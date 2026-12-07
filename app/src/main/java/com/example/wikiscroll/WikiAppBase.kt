@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -92,7 +93,6 @@ fun WikiCalmCanvasScreen() {
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // false = summary card mode; true = full article mode
     var readingFullArticle by remember { mutableStateOf(false) }
 
     var autoScrollEnabled by remember { mutableStateOf(true) }
@@ -146,7 +146,9 @@ fun WikiCalmCanvasScreen() {
 
     fun topUpPrefetchQueue() {
         scope.launch {
-            while (prefetchQueue.size < 3) {
+            var attempts = 0
+            while (prefetchQueue.size < 3 && attempts < 8) {
+                attempts++
                 repository.fetchRandomSummaryArticle().onSuccess { nextItem ->
                     if (nextItem.sourceUrl != currentArticle?.sourceUrl &&
                         prefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }
@@ -227,9 +229,15 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    LaunchedEffect(isTtsReady) {
+    LaunchedEffect(Unit) {
         if (currentArticle == null) {
             advanceToNextArticle(autoPlay = isTtsReady)
+        }
+    }
+
+    LaunchedEffect(isTtsReady) {
+        if (isTtsReady && currentArticle != null && !isSpeaking && !readingFullArticle) {
+            currentArticle?.let { speechEngine.speakFrom(it.summarySentences, 0) }
         }
     }
 
@@ -290,37 +298,90 @@ fun WikiCalmCanvasScreen() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                    .padding(start = 22.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = currentTab.title,
-                    color = WikiPalette.TextPrimary,
-                    fontFamily = FontFamily.Serif,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                if (currentTab == AppTab.FEED && readingFullArticle) {
-                    AssistChip(
-                        onClick = {
-                            readingFullArticle = false
-                            bottomPullAccumPx = 0f
-                            currentArticle?.let {
-                                if (isTtsReady) speechEngine.speakFrom(it.summarySentences, 0)
-                            }
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.ArrowUpward,
-                                contentDescription = null,
-                                tint = WikiPalette.Accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        label = { Text("Summary", color = WikiPalette.Accent) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = currentTab.title,
+                        color = WikiPalette.TextPrimary,
+                        fontFamily = FontFamily.Serif,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold
                     )
+
+                    if (currentTab == AppTab.FEED && readingFullArticle) {
+                        AssistChip(
+                            onClick = {
+                                readingFullArticle = false
+                                bottomPullAccumPx = 0f
+                                currentArticle?.let {
+                                    if (isTtsReady) speechEngine.speakFrom(it.summarySentences, 0)
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = null,
+                                    tint = WikiPalette.Accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("Summary", color = WikiPalette.Accent) }
+                        )
+                    }
+                }
+
+                // Compact Top-Right TTS Controls
+                if (currentTab == AppTab.FEED && currentArticle != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            color = WikiPalette.Elevated,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { ttsExpanded = !ttsExpanded }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.RecordVoiceOver,
+                                    contentDescription = "Voice and Speed",
+                                    tint = if (ttsExpanded) WikiPalette.Accent else WikiPalette.TextPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = WikiPalette.Accent,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { togglePlayPause() }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isSpeaking) {
+                                        Icons.Rounded.Pause
+                                    } else {
+                                        Icons.Rounded.PlayArrow
+                                    },
+                                    contentDescription = if (isSpeaking) "Pause" else "Play",
+                                    tint = WikiPalette.ButtonInk,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -360,7 +421,6 @@ fun WikiCalmCanvasScreen() {
                             val isSaved = savedArticles.any { it.sourceUrl == article.sourceUrl }
 
                             if (!readingFullArticle) {
-                                // SUMMARY CARD VIEW
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -390,10 +450,9 @@ fun WikiCalmCanvasScreen() {
                                                 }
                                             )
                                         }
-                                        .padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 175.dp),
+                                        .padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    // Canvas shown immediately regardless of full-article load state
                                     CanvasCard(
                                         bitmap = article.canvasBitmap,
                                         title = article.title
@@ -416,68 +475,47 @@ fun WikiCalmCanvasScreen() {
                                         )
                                     }
 
+                                    // Icon-only Like, Dislike, and Save row with zero extra padding underneath
                                     Row(
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        FilterChip(
-                                            selected = reaction == ReactionState.LIKED,
+                                        IconOnlyActionButton(
+                                            icon = Icons.Rounded.ThumbUp,
+                                            contentDescription = "Like",
+                                            active = reaction == ReactionState.LIKED,
                                             onClick = {
                                                 reaction = if (reaction == ReactionState.LIKED) {
                                                     ReactionState.NONE
                                                 } else {
                                                     ReactionState.LIKED
                                                 }
-                                            },
-                                            label = { Text("Like") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.ThumbUp,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
                                             }
                                         )
 
-                                        FilterChip(
-                                            selected = reaction == ReactionState.DISLIKED,
+                                        IconOnlyActionButton(
+                                            icon = Icons.Rounded.ThumbDown,
+                                            contentDescription = "Dislike",
+                                            active = reaction == ReactionState.DISLIKED,
                                             onClick = {
                                                 reaction = if (reaction == ReactionState.DISLIKED) {
                                                     ReactionState.NONE
                                                 } else {
                                                     ReactionState.DISLIKED
                                                 }
-                                            },
-                                            label = { Text("Dislike") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.ThumbDown,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
                                             }
                                         )
 
-                                        FilterChip(
-                                            selected = isSaved,
+                                        IconOnlyActionButton(
+                                            icon = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = "Save",
+                                            active = isSaved,
                                             onClick = {
                                                 if (isSaved) {
                                                     savedArticles.removeAll { it.sourceUrl == article.sourceUrl }
                                                 } else {
                                                     savedArticles.add(0, article)
                                                 }
-                                            },
-                                            label = { Text(if (isSaved) "Saved" else "Save") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = if (isSaved) {
-                                                        Icons.Rounded.Bookmark
-                                                    } else {
-                                                        Icons.Rounded.BookmarkBorder
-                                                    },
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
                                             }
                                         )
                                     }
@@ -495,7 +533,6 @@ fun WikiCalmCanvasScreen() {
                                         )
                                     }
 
-                                    // Bottom pull cue (active after reaching bottom of summary)
                                     if (atSummaryBottom) {
                                         val pullDepth = abs(bottomPullAccumPx)
                                         val cueText = when {
@@ -505,7 +542,7 @@ fun WikiCalmCanvasScreen() {
                                         }
                                         Surface(
                                             color = WikiPalette.Surface,
-                                            shape = RoundedCornerShape(14.dp),
+                                            shape = RoundedCornerShape(16.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(top = 8.dp)
@@ -521,7 +558,6 @@ fun WikiCalmCanvasScreen() {
                                     }
                                 }
 
-                                // Skip to End chip when summary is longer than viewport and not at bottom yet
                                 if (hasLongSummary && !atSummaryBottom) {
                                     AssistChip(
                                         onClick = {
@@ -542,12 +578,11 @@ fun WikiCalmCanvasScreen() {
                                             containerColor = WikiPalette.Surface
                                         ),
                                         modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(end = 22.dp, top = 4.dp)
+                                            .align(Alignment.TopStart)
+                                            .padding(start = 22.dp, top = 4.dp)
                                     )
                                 }
                             } else {
-                                // FULL ARTICLE VIEW
                                 val flatBody = article.allBodySentences
                                 LazyColumn(
                                     state = fullArticleListState,
@@ -555,7 +590,7 @@ fun WikiCalmCanvasScreen() {
                                         start = 22.dp,
                                         end = 22.dp,
                                         top = 8.dp,
-                                        bottom = 175.dp
+                                        bottom = 140.dp
                                     ),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier.fillMaxSize()
@@ -628,133 +663,92 @@ fun WikiCalmCanvasScreen() {
                                 }
                             }
 
-                            // Expandable Floating TTS Button
-                            Column(
+                            // Expandable TTS Popover anchored cleanly in the top-right corner
+                            AnimatedVisibility(
+                                visible = ttsExpanded,
                                 modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(end = 18.dp, bottom = 88.dp),
-                                horizontalAlignment = Alignment.End
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 16.dp)
                             ) {
-                                AnimatedVisibility(visible = ttsExpanded) {
-                                    Surface(
-                                        color = WikiPalette.Elevated,
-                                        shape = RoundedCornerShape(22.dp),
-                                        tonalElevation = 8.dp,
-                                        modifier = Modifier
-                                            .widthIn(min = 210.dp, max = 280.dp)
-                                            .padding(bottom = 10.dp)
+                                Surface(
+                                    color = WikiPalette.Elevated,
+                                    shape = RoundedCornerShape(22.dp),
+                                    tonalElevation = 8.dp,
+                                    modifier = Modifier.widthIn(min = 210.dp, max = 270.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Column(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
+                                            Text(
+                                                text = "TTS Controls",
+                                                color = WikiPalette.Accent,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp
+                                            )
+                                            TextButton(
+                                                onClick = { cycleSpeed() },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                             ) {
-                                                Text(
-                                                    text = "TTS Controls",
-                                                    color = WikiPalette.Accent,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    fontSize = 13.sp
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Speed,
+                                                    contentDescription = null,
+                                                    tint = WikiPalette.Accent,
+                                                    modifier = Modifier.size(16.dp)
                                                 )
-                                                TextButton(
-                                                    onClick = { cycleSpeed() },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("${speechRate}x", color = WikiPalette.TextPrimary)
+                                            }
+                                        }
+
+                                        Text(
+                                            text = "Voice",
+                                            color = WikiPalette.TextDimmed,
+                                            fontSize = 12.sp
+                                        )
+
+                                        if (voices.isEmpty()) {
+                                            Text(
+                                                text = "Default system voice",
+                                                color = WikiPalette.TextPrimary,
+                                                fontSize = 13.sp
+                                            )
+                                        } else {
+                                            voices.take(5).forEach { voice ->
+                                                val isSelected = voice.id == selectedVoiceId
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(
+                                                            if (isSelected) WikiPalette.HighlightBg
+                                                            else Color.Transparent
+                                                        )
+                                                        .clickable { speechEngine.setVoice(voice.id) }
+                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Rounded.Speed,
+                                                        imageVector = Icons.Rounded.RecordVoiceOver,
                                                         contentDescription = null,
-                                                        tint = WikiPalette.Accent,
+                                                        tint = if (isSelected) WikiPalette.Accent else WikiPalette.TextDimmed,
                                                         modifier = Modifier.size(16.dp)
                                                     )
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text("${speechRate}x", color = WikiPalette.TextPrimary)
-                                                }
-                                            }
-
-                                            Text(
-                                                text = "Voice",
-                                                color = WikiPalette.TextDimmed,
-                                                fontSize = 12.sp
-                                            )
-
-                                            if (voices.isEmpty()) {
-                                                Text(
-                                                    text = "Default system voice",
-                                                    color = WikiPalette.TextPrimary,
-                                                    fontSize = 13.sp
-                                                )
-                                            } else {
-                                                voices.take(5).forEach { voice ->
-                                                    val isSelected = voice.id == selectedVoiceId
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clip(RoundedCornerShape(12.dp))
-                                                            .background(
-                                                                if (isSelected) WikiPalette.HighlightBg
-                                                                else Color.Transparent
-                                                            )
-                                                            .clickable { speechEngine.setVoice(voice.id) }
-                                                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.RecordVoiceOver,
-                                                            contentDescription = null,
-                                                            tint = if (isSelected) WikiPalette.Accent else WikiPalette.TextDimmed,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
-                                                        Text(
-                                                            text = voice.label,
-                                                            color = if (isSelected) WikiPalette.Accent else WikiPalette.TextPrimary,
-                                                            fontSize = 13.sp,
-                                                            maxLines = 1
-                                                        )
-                                                    }
+                                                    Text(
+                                                        text = voice.label,
+                                                        color = if (isSelected) WikiPalette.Accent else WikiPalette.TextPrimary,
+                                                        fontSize = 13.sp,
+                                                        maxLines = 1
+                                                    )
                                                 }
                                             }
                                         }
-                                    }
-                                }
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    SmallFloatingActionButton(
-                                        onClick = { ttsExpanded = !ttsExpanded },
-                                        shape = CircleShape,
-                                        containerColor = WikiPalette.Elevated,
-                                        contentColor = WikiPalette.Accent
-                                    ) {
-                                        Icon(
-                                            imageVector = if (ttsExpanded) {
-                                                Icons.Rounded.KeyboardArrowDown
-                                            } else {
-                                                Icons.Rounded.RecordVoiceOver
-                                            },
-                                            contentDescription = "TTS Speed and Voice"
-                                        )
-                                    }
-
-                                    FloatingActionButton(
-                                        onClick = { togglePlayPause() },
-                                        shape = CircleShape,
-                                        containerColor = WikiPalette.Accent,
-                                        contentColor = WikiPalette.ButtonInk
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isSpeaking) {
-                                                Icons.Rounded.Pause
-                                            } else {
-                                                Icons.Rounded.PlayArrow
-                                            },
-                                            contentDescription = if (isSpeaking) "Pause TTS" else "Play TTS"
-                                        )
                                     }
                                 }
                             }
@@ -770,7 +764,7 @@ fun WikiCalmCanvasScreen() {
                     ) {
                         if (savedArticles.isEmpty()) {
                             Text(
-                                text = "No saved articles yet. Tap Save on any summary card to keep it here.",
+                                text = "No saved articles yet. Tap the bookmark icon on any summary to keep it here.",
                                 color = WikiPalette.TextDimmed,
                                 fontSize = 15.sp
                             )
@@ -782,7 +776,7 @@ fun WikiCalmCanvasScreen() {
                                 itemsIndexed(savedArticles) { _, item ->
                                     Surface(
                                         color = WikiPalette.Surface,
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = RoundedCornerShape(18.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
@@ -836,19 +830,19 @@ fun WikiCalmCanvasScreen() {
                 }
             }
 
-            // Super-rounded icon-only floating island (wider than tall, sleek pill)
+            // Thicker, super-rounded icon-only floating island
             Surface(
                 color = WikiPalette.Surface,
-                shape = CircleShape,
-                tonalElevation = 8.dp,
+                shape = RoundedCornerShape(32.dp),
+                tonalElevation = 10.dp,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(bottom = 14.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AppTab.entries.forEach { tab ->
@@ -862,8 +856,8 @@ fun WikiCalmCanvasScreen() {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(width = 48.dp, height = 38.dp)
-                                .clip(CircleShape)
+                                .size(width = 52.dp, height = 44.dp)
+                                .clip(RoundedCornerShape(24.dp))
                                 .background(
                                     if (selected) WikiPalette.HighlightBg else Color.Transparent
                                 )
@@ -873,13 +867,46 @@ fun WikiCalmCanvasScreen() {
                                 imageVector = icon,
                                 contentDescription = tab.title,
                                 tint = if (selected) WikiPalette.Accent else WikiPalette.TextDimmed,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun IconOnlyActionButton(
+    icon: ImageVector,
+    contentDescription: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val containerColor by animateColorAsState(
+        targetValue = if (active) WikiPalette.HighlightBg else WikiPalette.Surface,
+        label = "actionBg"
+    )
+    val tintColor by animateColorAsState(
+        targetValue = if (active) WikiPalette.Accent else WikiPalette.TextDimmed,
+        label = "actionTint"
+    )
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(containerColor)
+            .clickable(onClick = onClick)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tintColor,
+            modifier = Modifier.size(20.dp)
+        )
     }
 }
 
