@@ -6,7 +6,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,15 +22,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -96,11 +99,12 @@ fun WikiCalmCanvasScreen() {
     var readingFullArticle by remember { mutableStateOf(false) }
 
     var autoScrollEnabled by remember { mutableStateOf(true) }
-    var speechRate by remember { mutableFloatStateOf(1.0f) }
+    var speechRate by remember { mutableFloatStateOf(1.15f) }
     var ttsExpanded by remember { mutableStateOf(false) }
 
     var reaction by remember { mutableStateOf(ReactionState.NONE) }
     val savedArticles = remember { mutableStateListOf<WikiArticle>() }
+    val downloadedArticles = remember { mutableStateListOf<WikiArticle>() }
 
     val activeSentenceIndex by speechEngine.activeSentenceIndex.collectAsState()
     val isSpeaking by speechEngine.isSpeaking.collectAsState()
@@ -110,17 +114,18 @@ fun WikiCalmCanvasScreen() {
 
     val summaryScrollState = rememberScrollState()
     val fullArticleListState = rememberLazyListState()
+    val isSummaryDragging by summaryScrollState.interactionSource.collectIsDraggedAsState()
     val isFullDragging by fullArticleListState.interactionSource.collectIsDraggedAsState()
 
     val density = LocalDensity.current
-    val normalPullThresholdPx = with(density) { 75.dp.toPx() }
+    val normalPullThresholdPx = with(density) { 80.dp.toPx() }
     val highPullThresholdPx = with(density) { 210.dp.toPx() }
-    var bottomPullAccumPx by remember { mutableFloatStateOf(0f) }
+    var bottomPullPx by remember { mutableFloatStateOf(0f) }
 
     val atSummaryBottom by remember {
         derivedStateOf {
             summaryScrollState.maxValue == 0 ||
-                summaryScrollState.value >= summaryScrollState.maxValue - 8
+                summaryScrollState.value >= summaryScrollState.maxValue - 4
         }
     }
 
@@ -147,7 +152,7 @@ fun WikiCalmCanvasScreen() {
     fun topUpPrefetchQueue() {
         scope.launch {
             var attempts = 0
-            while (prefetchQueue.size < 3 && attempts < 8) {
+            while (prefetchQueue.size < 3 && attempts < 10) {
                 attempts++
                 repository.fetchRandomSummaryArticle().onSuccess { nextItem ->
                     if (nextItem.sourceUrl != currentArticle?.sourceUrl &&
@@ -167,7 +172,7 @@ fun WikiCalmCanvasScreen() {
         readingFullArticle = false
         reaction = ReactionState.NONE
         autoScrollEnabled = true
-        bottomPullAccumPx = 0f
+        bottomPullPx = 0f
         isLoading = false
         errorMessage = null
 
@@ -189,12 +194,13 @@ fun WikiCalmCanvasScreen() {
     fun advanceToNextArticle(autoPlay: Boolean = true) {
         scope.launch {
             speechEngine.pauseOrStop()
-            bottomPullAccumPx = 0f
+            bottomPullPx = 0f
             readingFullArticle = false
 
             if (prefetchQueue.isNotEmpty()) {
                 val next = prefetchQueue.removeAt(0)
                 activateArticle(next, autoPlay = autoPlay)
+                topUpPrefetchQueue()
             } else {
                 isLoading = true
                 errorMessage = null
@@ -212,7 +218,7 @@ fun WikiCalmCanvasScreen() {
         val active = currentArticle ?: return
         readingFullArticle = true
         autoScrollEnabled = true
-        bottomPullAccumPx = 0f
+        bottomPullPx = 0f
 
         scope.launch {
             fullArticleListState.scrollToItem(0)
@@ -229,6 +235,62 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    fun toggleDownloadArticle(target: WikiArticle) {
+        scope.launch {
+            val existingIdx = downloadedArticles.indexOfFirst { it.sourceUrl == target.sourceUrl }
+            if (existingIdx >= 0) {
+                downloadedArticles.removeAt(existingIdx)
+                if (currentArticle?.sourceUrl == target.sourceUrl) {
+                    currentArticle = currentArticle?.copy(isDownloaded = false)
+                }
+            } else {
+                val fullReady = if (target.isFullArticleLoaded) {
+                    target
+                } else {
+                    repository.fetchFullArticle(target).getOrElse { target }
+                }.copy(isDownloaded = true)
+
+                downloadedArticles.add(0, fullReady)
+                if (currentArticle?.sourceUrl == fullReady.sourceUrl) {
+                    currentArticle = fullReady
+                }
+            }
+        }
+    }
+
+    // Non-blocking pull-up tracker that only activates once already at the bottom of the summary
+    val bottomPullConnection = remember(atSummaryBottom) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (atSummaryBottom && source == NestedScrollSource.Drag && available.y < 0f) {
+                    bottomPullPx += (-available.y)
+                } else if (available.y > 0f && bottomPullPx > 0f) {
+                    bottomPullPx = (bottomPullPx - available.y).coerceAtLeast(0f)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (atSummaryBottom && bottomPullPx > 0f) {
+                    val pulled = bottomPullPx
+                    bottomPullPx = 0f
+                    if (pulled >= highPullThresholdPx) {
+                        openFullArticle()
+                    } else if (pulled >= normalPullThresholdPx) {
+                        advanceToNextArticle(autoPlay = true)
+                    }
+                } else {
+                    bottomPullPx = 0f
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (currentArticle == null) {
             advanceToNextArticle(autoPlay = isTtsReady)
@@ -241,8 +303,8 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    LaunchedEffect(isFullDragging) {
-        if (isFullDragging && autoScrollEnabled) {
+    LaunchedEffect(isSummaryDragging, isFullDragging) {
+        if ((isSummaryDragging || isFullDragging) && autoScrollEnabled) {
             autoScrollEnabled = false
         }
     }
@@ -273,11 +335,11 @@ fun WikiCalmCanvasScreen() {
     }
 
     fun cycleSpeed() {
-        speechRate = when (speechRate) {
-            0.85f -> 1.0f
-            1.0f -> 1.25f
-            1.25f -> 1.5f
-            else -> 0.85f
+        speechRate = when {
+            speechRate < 1.1f -> 1.15f
+            speechRate < 1.3f -> 1.35f
+            speechRate < 1.55f -> 1.6f
+            else -> 1.0f
         }
         speechEngine.setSpeechRate(speechRate)
         val active = currentArticle ?: return
@@ -318,7 +380,7 @@ fun WikiCalmCanvasScreen() {
                         AssistChip(
                             onClick = {
                                 readingFullArticle = false
-                                bottomPullAccumPx = 0f
+                                bottomPullPx = 0f
                                 currentArticle?.let {
                                     if (isTtsReady) speechEngine.speakFrom(it.summarySentences, 0)
                                 }
@@ -336,7 +398,6 @@ fun WikiCalmCanvasScreen() {
                     }
                 }
 
-                // Compact Top-Right TTS Controls
                 if (currentTab == AppTab.FEED && currentArticle != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -419,37 +480,14 @@ fun WikiCalmCanvasScreen() {
                         currentArticle != null -> {
                             val article = currentArticle!!
                             val isSaved = savedArticles.any { it.sourceUrl == article.sourceUrl }
+                            val isDownloaded = downloadedArticles.any { it.sourceUrl == article.sourceUrl }
 
                             if (!readingFullArticle) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
+                                        .nestedScroll(bottomPullConnection)
                                         .verticalScroll(summaryScrollState)
-                                        .pointerInput(atSummaryBottom, article.sourceUrl) {
-                                            detectVerticalDragGestures(
-                                                onDragEnd = {
-                                                    if (atSummaryBottom && bottomPullAccumPx < 0f) {
-                                                        val pulled = abs(bottomPullAccumPx)
-                                                        if (pulled >= highPullThresholdPx) {
-                                                            openFullArticle()
-                                                        } else if (pulled >= normalPullThresholdPx) {
-                                                            advanceToNextArticle(autoPlay = true)
-                                                        }
-                                                    }
-                                                    bottomPullAccumPx = 0f
-                                                },
-                                                onDragCancel = {
-                                                    bottomPullAccumPx = 0f
-                                                },
-                                                onVerticalDrag = { _, dragAmount ->
-                                                    if (atSummaryBottom && dragAmount < 0f) {
-                                                        bottomPullAccumPx += dragAmount
-                                                    } else if (dragAmount > 0f && bottomPullAccumPx < 0f) {
-                                                        bottomPullAccumPx = (bottomPullAccumPx + dragAmount).coerceAtMost(0f)
-                                                    }
-                                                }
-                                            )
-                                        }
                                         .padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
@@ -475,7 +513,7 @@ fun WikiCalmCanvasScreen() {
                                         )
                                     }
 
-                                    // Icon-only Like, Dislike, and Save row with zero extra padding underneath
+                                    // Icon-only Like, Dislike, Save, and Download row with zero extra padding underneath
                                     Row(
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -518,6 +556,13 @@ fun WikiCalmCanvasScreen() {
                                                 }
                                             }
                                         )
+
+                                        IconOnlyActionButton(
+                                            icon = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                            contentDescription = "Download",
+                                            active = isDownloaded,
+                                            onClick = { toggleDownloadArticle(article) }
+                                        )
                                     }
 
                                     HorizontalDivider(color = WikiPalette.Divider)
@@ -534,10 +579,9 @@ fun WikiCalmCanvasScreen() {
                                     }
 
                                     if (atSummaryBottom) {
-                                        val pullDepth = abs(bottomPullAccumPx)
                                         val cueText = when {
-                                            pullDepth >= highPullThresholdPx -> "Release to open Full Article"
-                                            pullDepth >= normalPullThresholdPx -> "Release for Next Article (pull higher for Full Article)"
+                                            bottomPullPx >= highPullThresholdPx -> "Release to open Full Article"
+                                            bottomPullPx >= normalPullThresholdPx -> "Release for Next Article · Pull higher for Full Article"
                                             else -> "Pull up for Next Article · Pull high for Full Article"
                                         }
                                         Surface(
@@ -549,7 +593,7 @@ fun WikiCalmCanvasScreen() {
                                         ) {
                                             Text(
                                                 text = cueText,
-                                                color = if (pullDepth >= highPullThresholdPx) WikiPalette.Accent else WikiPalette.TextDimmed,
+                                                color = if (bottomPullPx >= highPullThresholdPx) WikiPalette.Accent else WikiPalette.TextDimmed,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier.padding(14.dp)
@@ -663,7 +707,7 @@ fun WikiCalmCanvasScreen() {
                                 }
                             }
 
-                            // Expandable TTS Popover anchored cleanly in the top-right corner
+                            // Expandable TTS Popover anchored in the top-right corner
                             AnimatedVisibility(
                                 visible = ttsExpanded,
                                 modifier = Modifier
@@ -702,7 +746,10 @@ fun WikiCalmCanvasScreen() {
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                                 Spacer(Modifier.width(4.dp))
-                                                Text("${speechRate}x", color = WikiPalette.TextPrimary)
+                                                Text(
+                                                    text = "${String.format(Locale.US, "%.2f", speechRate).trimEnd('0').trimEnd('.')}x",
+                                                    color = WikiPalette.TextPrimary
+                                                )
                                             }
                                         }
 
@@ -757,51 +804,97 @@ fun WikiCalmCanvasScreen() {
                 }
 
                 AppTab.SAVES -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 24.dp, vertical = 12.dp)
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 120.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
                     ) {
-                        if (savedArticles.isEmpty()) {
-                            Text(
-                                text = "No saved articles yet. Tap the bookmark icon on any summary to keep it here.",
-                                color = WikiPalette.TextDimmed,
-                                fontSize = 15.sp
-                            )
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(bottom = 110.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                        item(key = "downloads_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                itemsIndexed(savedArticles) { _, item ->
-                                    Surface(
-                                        color = WikiPalette.Surface,
-                                        shape = RoundedCornerShape(18.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                currentTab = AppTab.FEED
-                                                activateArticle(item, autoPlay = true)
-                                            }
+                                Text(
+                                    text = "DOWNLOADS (${downloadedArticles.size})",
+                                    color = WikiPalette.Accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.4.sp
+                                )
+                                if (currentArticle != null) {
+                                    val active = currentArticle!!
+                                    val alreadyDownloaded = downloadedArticles.any { it.sourceUrl == active.sourceUrl }
+                                    TextButton(
+                                        onClick = { toggleDownloadArticle(active) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                     ) {
-                                        Column(modifier = Modifier.padding(16.dp)) {
-                                            Text(
-                                                text = item.title,
-                                                color = WikiPalette.TextPrimary,
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontSize = 17.sp
-                                            )
-                                            if (item.description.isNotBlank()) {
-                                                Spacer(Modifier.height(4.dp))
-                                                Text(
-                                                    text = item.description,
-                                                    color = WikiPalette.TextDimmed,
-                                                    fontSize = 13.sp
-                                                )
-                                            }
-                                        }
+                                        Text(
+                                            text = if (alreadyDownloaded) "Downloaded" else "+ Download Current",
+                                            color = WikiPalette.Accent,
+                                            fontSize = 12.sp
+                                        )
                                     }
                                 }
+                            }
+                        }
+
+                        if (downloadedArticles.isEmpty()) {
+                            item(key = "empty_downloads") {
+                                Text(
+                                    text = "No downloaded articles yet. Tap the download icon on an article to keep a full copy ready here.",
+                                    color = WikiPalette.TextDimmed,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        } else {
+                            itemsIndexed(downloadedArticles, key = { _, it -> "dl_${it.sourceUrl}" }) { _, item ->
+                                ShelfArticleCard(
+                                    article = item,
+                                    badge = "DOWNLOADED",
+                                    onOpen = {
+                                        currentTab = AppTab.FEED
+                                        activateArticle(item, autoPlay = true)
+                                    },
+                                    onRemove = { toggleDownloadArticle(item) }
+                                )
+                            }
+                        }
+
+                        item(key = "saved_header") {
+                            Text(
+                                text = "SAVED (${savedArticles.size})",
+                                color = WikiPalette.Accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp,
+                                modifier = Modifier.padding(top = 12.dp)
+                            )
+                        }
+
+                        if (savedArticles.isEmpty()) {
+                            item(key = "empty_saved") {
+                                Text(
+                                    text = "No saved bookmarks yet. Tap the bookmark icon on any card to save it here.",
+                                    color = WikiPalette.TextDimmed,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        } else {
+                            itemsIndexed(savedArticles, key = { _, it -> "saved_${it.sourceUrl}" }) { _, item ->
+                                ShelfArticleCard(
+                                    article = item,
+                                    badge = null,
+                                    onOpen = {
+                                        currentTab = AppTab.FEED
+                                        activateArticle(item, autoPlay = true)
+                                    },
+                                    onRemove = {
+                                        savedArticles.removeAll { it.sourceUrl == item.sourceUrl }
+                                    }
+                                )
                             }
                         }
                     }
@@ -824,7 +917,7 @@ fun WikiCalmCanvasScreen() {
                         )
                         SettingsHubCard(
                             title = "App Info",
-                            subtitle = "WikiCalmScroll v0.3"
+                            subtitle = "WikiCalmScroll v0.3 · Prefetch buffer: ${prefetchQueue.size}/3 ready"
                         )
                     }
                 }
@@ -872,6 +965,67 @@ fun WikiCalmCanvasScreen() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfArticleCard(
+    article: WikiArticle,
+    badge: String?,
+    onOpen: () -> Unit,
+    onRemove: () -> Unit
+) {
+    Surface(
+        color = WikiPalette.Surface,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
+            ) {
+                if (badge != null) {
+                    Text(
+                        text = badge,
+                        color = WikiPalette.Accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.2.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                }
+                Text(
+                    text = article.title,
+                    color = WikiPalette.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp
+                )
+                if (article.description.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = article.description,
+                        color = WikiPalette.TextDimmed,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+
+            IconButton(onClick = onRemove) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Remove",
+                    tint = WikiPalette.TextDimmed
+                )
             }
         }
     }
