@@ -3,6 +3,7 @@ package com.example.wikiscroll
 import android.content.Context
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,12 +16,21 @@ import java.net.URLEncoder
 import java.text.BreakIterator
 import java.util.Locale
 
+data class TtsVoiceOption(
+    val id: String,
+    val label: String
+)
+
 data class WikiArticle(
     val title: String,
     val description: String,
-    val sentences: List<String>,
+    val introSentences: List<String>,
+    val bodySentences: List<String>,
     val sourceUrl: String
-)
+) {
+    val allSentences: List<String>
+        get() = introSentences + bodySentences
+}
 
 object SentenceSplitter {
     fun split(text: String, locale: Locale = Locale.US): List<String> {
@@ -59,23 +69,43 @@ class WikiRepository {
                 ?: "https://en.wikipedia.org/wiki/${title.replace(" ", "_")}"
 
             val encodedTitle = URLEncoder.encode(title, "UTF-8")
-            val actionUrl =
+
+            // 1. Intro extract
+            val introUrl =
                 "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&format=json&titles=$encodedTitle"
-            val extractJson = httpGet(actionUrl)
-            val pages = JSONObject(extractJson)
-                .getJSONObject("query")
-                .getJSONObject("pages")
-            val firstKey = pages.keys().next()
-            val fullExtract = pages.getJSONObject(firstKey)
+            val introJson = httpGet(introUrl)
+            val introPages = JSONObject(introJson).getJSONObject("query").getJSONObject("pages")
+            val introKey = introPages.keys().next()
+            val introRaw = introPages.getJSONObject(introKey)
                 .optString("extract", summaryObj.optString("extract", ""))
 
-            val sentences = SentenceSplitter.split(fullExtract)
-            require(sentences.isNotEmpty()) { "Empty article extract returned." }
+            // 2. Full extract (intro + sections)
+            val fullUrl =
+                "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&format=json&titles=$encodedTitle"
+            val fullJson = httpGet(fullUrl)
+            val fullPages = JSONObject(fullJson).getJSONObject("query").getJSONObject("pages")
+            val fullKey = fullPages.keys().next()
+            val fullRaw = fullPages.getJSONObject(fullKey).optString("extract", introRaw)
+
+            val bodyRemainder = if (fullRaw.startsWith(introRaw) && fullRaw.length > introRaw.length) {
+                fullRaw.substring(introRaw.length)
+            } else {
+                ""
+            }
+
+            val introSentences = SentenceSplitter.split(introRaw)
+            val bodySentences = SentenceSplitter.split(bodyRemainder)
+                .filterNot { it.startsWith("==") && it.endsWith("==") }
+
+            require(introSentences.isNotEmpty() || bodySentences.isNotEmpty()) {
+                "Empty article extract returned."
+            }
 
             WikiArticle(
                 title = title,
                 description = description,
-                sentences = sentences,
+                introSentences = introSentences,
+                bodySentences = bodySentences,
                 sourceUrl = pageUrl
             )
         }
@@ -86,7 +116,7 @@ class WikiRepository {
             requestMethod = "GET"
             connectTimeout = 8_000
             readTimeout = 8_000
-            setRequestProperty("User-Agent", "WikiCalmScroll/0.1 (contact@example.com)")
+            setRequestProperty("User-Agent", "WikiCalmScroll/0.2 (contact@example.com)")
         }
         return conn.inputStream.bufferedReader().use { it.readText() }
     }
@@ -96,10 +126,13 @@ interface SpeechEngine {
     val activeSentenceIndex: StateFlow<Int>
     val isSpeaking: StateFlow<Boolean>
     val isReady: StateFlow<Boolean>
+    val availableVoices: StateFlow<List<TtsVoiceOption>>
+    val selectedVoiceId: StateFlow<String?>
 
     fun speakFrom(sentences: List<String>, startIndex: Int = 0)
     fun pauseOrStop()
     fun setSpeechRate(rate: Float)
+    fun setVoice(voiceId: String)
     fun shutdown()
 }
 
@@ -113,6 +146,13 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     private val _isReady = MutableStateFlow(false)
     override val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
 
+    private val _availableVoices = MutableStateFlow<List<TtsVoiceOption>>(emptyList())
+    override val availableVoices: StateFlow<List<TtsVoiceOption>> = _availableVoices.asStateFlow()
+
+    private val _selectedVoiceId = MutableStateFlow<String?>(null)
+    override val selectedVoiceId: StateFlow<String?> = _selectedVoiceId.asStateFlow()
+
+    private var voicesById: Map<String, Voice> = emptyMap()
     private var currentSentences: List<String> = emptyList()
     private var speechRate: Float = 1.0f
     private var tts: TextToSpeech? = null
@@ -122,9 +162,40 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale.US
                 tts?.setSpeechRate(speechRate)
+                loadVoices()
                 attachListener()
                 _isReady.value = true
             }
+        }
+    }
+
+    private fun loadVoices() {
+        val engine = tts ?: return
+        val voiceSet = engine.voices.orEmpty()
+        val mapped = voiceSet
+            .filter { !it.isNetworkConnectionRequired }
+            .sortedWith(
+                compareBy<Voice> { if (it.locale.language == "en") 0 else 1 }
+                    .thenBy { it.locale.displayName }
+                    .thenBy { it.name }
+            )
+            .take(24)
+
+        voicesById = mapped.associateBy { it.name }
+        _availableVoices.value = mapped.mapIndexed { idx, voice ->
+            val shortName = voice.name.substringAfterLast("#").substringAfterLast("-")
+            TtsVoiceOption(
+                id = voice.name,
+                label = "${voice.locale.language.uppercase()} · $shortName (${idx + 1})"
+            )
+        }
+
+        val current = engine.voice
+        if (current != null) {
+            _selectedVoiceId.value = current.name
+        } else if (mapped.isNotEmpty()) {
+            engine.voice = mapped.first()
+            _selectedVoiceId.value = mapped.first().name
         }
     }
 
@@ -173,6 +244,12 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     override fun setSpeechRate(rate: Float) {
         speechRate = rate.coerceIn(0.6f, 2.0f)
         tts?.setSpeechRate(speechRate)
+    }
+
+    override fun setVoice(voiceId: String) {
+        val voice = voicesById[voiceId] ?: return
+        tts?.voice = voice
+        _selectedVoiceId.value = voiceId
     }
 
     override fun shutdown() {
