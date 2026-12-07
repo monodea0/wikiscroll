@@ -1,11 +1,12 @@
 package com.example.wikiscroll
-import java.util.Locale
+
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -38,6 +40,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 
 private enum class AppTab(val title: String) {
@@ -105,6 +108,7 @@ fun WikiCalmCanvasScreen() {
     var reaction by remember { mutableStateOf(ReactionState.NONE) }
     val savedArticles = remember { mutableStateListOf<WikiArticle>() }
     val downloadedArticles = remember { mutableStateListOf<WikiArticle>() }
+    var isBatchDownloading by remember { mutableStateOf(false) }
 
     val activeSentenceIndex by speechEngine.activeSentenceIndex.collectAsState()
     val isSpeaking by speechEngine.isSpeaking.collectAsState()
@@ -118,9 +122,10 @@ fun WikiCalmCanvasScreen() {
     val isFullDragging by fullArticleListState.interactionSource.collectIsDraggedAsState()
 
     val density = LocalDensity.current
-    val normalPullThresholdPx = with(density) { 80.dp.toPx() }
-    val highPullThresholdPx = with(density) { 210.dp.toPx() }
-    var bottomPullPx by remember { mutableFloatStateOf(0f) }
+    val nextArticlePullThresholdPx = with(density) { 90.dp.toPx() }
+    val sideSwipeThresholdPx = with(density) { 110.dp.toPx() }
+    var bottomNextPullPx by remember { mutableFloatStateOf(0f) }
+    var horizontalDragPx by remember { mutableFloatStateOf(0f) }
 
     val atSummaryBottom by remember {
         derivedStateOf {
@@ -172,7 +177,8 @@ fun WikiCalmCanvasScreen() {
         readingFullArticle = false
         reaction = ReactionState.NONE
         autoScrollEnabled = true
-        bottomPullPx = 0f
+        bottomNextPullPx = 0f
+        horizontalDragPx = 0f
         isLoading = false
         errorMessage = null
 
@@ -194,7 +200,8 @@ fun WikiCalmCanvasScreen() {
     fun advanceToNextArticle(autoPlay: Boolean = true) {
         scope.launch {
             speechEngine.pauseOrStop()
-            bottomPullPx = 0f
+            bottomNextPullPx = 0f
+            horizontalDragPx = 0f
             readingFullArticle = false
 
             if (prefetchQueue.isNotEmpty()) {
@@ -218,7 +225,8 @@ fun WikiCalmCanvasScreen() {
         val active = currentArticle ?: return
         readingFullArticle = true
         autoScrollEnabled = true
-        bottomPullPx = 0f
+        bottomNextPullPx = 0f
+        horizontalDragPx = 0f
 
         scope.launch {
             fullArticleListState.scrollToItem(0)
@@ -258,8 +266,52 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    // Non-blocking pull-up tracker that only activates once already at the bottom of the summary
-    val bottomPullConnection = remember(atSummaryBottom) {
+    fun batchDownloadQueueAndSaved(batchCount: Int = 3) {
+        if (isBatchDownloading) return
+        scope.launch {
+            isBatchDownloading = true
+            try {
+                val candidates = buildList {
+                    currentArticle?.let { add(it) }
+                    addAll(savedArticles)
+                    addAll(prefetchQueue.take(batchCount))
+                }.distinctBy { it.sourceUrl }
+
+                val toDownload = candidates
+                    .filterNot { cand -> downloadedArticles.any { it.sourceUrl == cand.sourceUrl } }
+                    .take(batchCount.coerceAtLeast(1))
+
+                if (toDownload.isEmpty()) {
+                    repeat(batchCount) {
+                        repository.fetchRandomSummaryArticle().onSuccess { fetched ->
+                            val full = repository.fetchFullArticle(fetched).getOrElse { fetched }
+                                .copy(isDownloaded = true)
+                            if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                                downloadedArticles.add(0, full)
+                            }
+                        }
+                    }
+                } else {
+                    for (item in toDownload) {
+                        val full = if (item.isFullArticleLoaded) {
+                            item
+                        } else {
+                            repository.fetchFullArticle(item).getOrElse { item }
+                        }.copy(isDownloaded = true)
+
+                        if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                            downloadedArticles.add(0, full)
+                        }
+                    }
+                }
+            } finally {
+                isBatchDownloading = false
+            }
+        }
+    }
+
+    // Smooth vertical scroll: once at the bottom of the summary, pulling up advances to the next article
+    val nextArticleScrollConnection = remember(atSummaryBottom) {
         object : NestedScrollConnection {
             override fun onPostScroll(
                 consumed: Offset,
@@ -267,24 +319,19 @@ fun WikiCalmCanvasScreen() {
                 source: NestedScrollSource
             ): Offset {
                 if (atSummaryBottom && source == NestedScrollSource.Drag && available.y < 0f) {
-                    bottomPullPx += (-available.y)
-                } else if (available.y > 0f && bottomPullPx > 0f) {
-                    bottomPullPx = (bottomPullPx - available.y).coerceAtLeast(0f)
+                    bottomNextPullPx += (-available.y)
+                } else if (available.y > 0f && bottomNextPullPx > 0f) {
+                    bottomNextPullPx = (bottomNextPullPx - available.y).coerceAtLeast(0f)
                 }
                 return Offset.Zero
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                if (atSummaryBottom && bottomPullPx > 0f) {
-                    val pulled = bottomPullPx
-                    bottomPullPx = 0f
-                    if (pulled >= highPullThresholdPx) {
-                        openFullArticle()
-                    } else if (pulled >= normalPullThresholdPx) {
-                        advanceToNextArticle(autoPlay = true)
-                    }
+                if (atSummaryBottom && bottomNextPullPx >= nextArticlePullThresholdPx) {
+                    bottomNextPullPx = 0f
+                    advanceToNextArticle(autoPlay = true)
                 } else {
-                    bottomPullPx = 0f
+                    bottomNextPullPx = 0f
                 }
                 return Velocity.Zero
             }
@@ -380,14 +427,15 @@ fun WikiCalmCanvasScreen() {
                         AssistChip(
                             onClick = {
                                 readingFullArticle = false
-                                bottomPullPx = 0f
+                                bottomNextPullPx = 0f
+                                horizontalDragPx = 0f
                                 currentArticle?.let {
                                     if (isTtsReady) speechEngine.speakFrom(it.summarySentences, 0)
                                 }
                             },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    imageVector = Icons.Rounded.ArrowBack,
                                     contentDescription = null,
                                     tint = WikiPalette.Accent,
                                     modifier = Modifier.size(16.dp)
@@ -486,7 +534,22 @@ fun WikiCalmCanvasScreen() {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .nestedScroll(bottomPullConnection)
+                                        .pointerInput(article.sourceUrl) {
+                                            detectHorizontalDragGestures(
+                                                onDragStart = { horizontalDragPx = 0f },
+                                                onDragCancel = { horizontalDragPx = 0f },
+                                                onDragEnd = {
+                                                    if (abs(horizontalDragPx) >= sideSwipeThresholdPx) {
+                                                        openFullArticle()
+                                                    }
+                                                    horizontalDragPx = 0f
+                                                },
+                                                onHorizontalDrag = { _, dragAmount ->
+                                                    horizontalDragPx += dragAmount
+                                                }
+                                            )
+                                        }
+                                        .nestedScroll(nextArticleScrollConnection)
                                         .verticalScroll(summaryScrollState)
                                         .padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -579,11 +642,7 @@ fun WikiCalmCanvasScreen() {
                                     }
 
                                     if (atSummaryBottom) {
-                                        val cueText = when {
-                                            bottomPullPx >= highPullThresholdPx -> "Release to open Full Article"
-                                            bottomPullPx >= normalPullThresholdPx -> "Release for Next Article · Pull higher for Full Article"
-                                            else -> "Pull up for Next Article · Pull high for Full Article"
-                                        }
+                                        val nextReady = bottomNextPullPx >= nextArticlePullThresholdPx
                                         Surface(
                                             color = WikiPalette.Surface,
                                             shape = RoundedCornerShape(16.dp),
@@ -592,8 +651,12 @@ fun WikiCalmCanvasScreen() {
                                                 .padding(top = 8.dp)
                                         ) {
                                             Text(
-                                                text = cueText,
-                                                color = if (bottomPullPx >= highPullThresholdPx) WikiPalette.Accent else WikiPalette.TextDimmed,
+                                                text = if (nextReady) {
+                                                    "Release for Next Article"
+                                                } else {
+                                                    "Scroll/pull up for Next Article · Swipe sideways for Full Article"
+                                                },
+                                                color = if (nextReady) WikiPalette.Accent else WikiPalette.TextDimmed,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier.padding(14.dp)
@@ -824,15 +887,15 @@ fun WikiCalmCanvasScreen() {
                                     fontWeight = FontWeight.Bold,
                                     letterSpacing = 1.4.sp
                                 )
-                                if (currentArticle != null) {
-                                    val active = currentArticle!!
-                                    val alreadyDownloaded = downloadedArticles.any { it.sourceUrl == active.sourceUrl }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TextButton(
-                                        onClick = { toggleDownloadArticle(active) },
+                                        onClick = { batchDownloadQueueAndSaved(batchCount = 3) },
+                                        enabled = !isBatchDownloading,
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                     ) {
                                         Text(
-                                            text = if (alreadyDownloaded) "Downloaded" else "+ Download Current",
+                                            text = if (isBatchDownloading) "Batching..." else "Batch Download (3)",
                                             color = WikiPalette.Accent,
                                             fontSize = 12.sp
                                         )
@@ -844,7 +907,7 @@ fun WikiCalmCanvasScreen() {
                         if (downloadedArticles.isEmpty()) {
                             item(key = "empty_downloads") {
                                 Text(
-                                    text = "No downloaded articles yet. Tap the download icon on an article to keep a full copy ready here.",
+                                    text = "No downloaded articles yet. Tap Batch Download (3) or the download icon on an entry.",
                                     color = WikiPalette.TextDimmed,
                                     fontSize = 14.sp
                                 )
@@ -909,7 +972,7 @@ fun WikiCalmCanvasScreen() {
                     ) {
                         SettingsHubCard(
                             title = "Personalization",
-                            subtitle = "Topic preferences, pull-depth tuning, and reading rhythm (coming soon)"
+                            subtitle = "Topic preferences, swipe sensitivity, and reading rhythm (coming soon)"
                         )
                         SettingsHubCard(
                             title = "Licenses & Attribution",
