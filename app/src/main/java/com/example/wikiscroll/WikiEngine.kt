@@ -36,6 +36,7 @@ data class WikiArticle(
     val canvasBitmap: Bitmap? = null,
     val fullSections: List<WikiSection> = emptyList(),
     val isFullArticleLoaded: Boolean = false,
+    val isDownloaded: Boolean = false,
     val sourceUrl: String
 ) {
     val allBodySentences: List<String>
@@ -123,6 +124,7 @@ class WikiRepository {
                 canvasBitmap = bitmap,
                 fullSections = emptyList(),
                 isFullArticleLoaded = false,
+                isDownloaded = false,
                 sourceUrl = pageUrl
             )
         }
@@ -267,7 +269,7 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
 
     private var voicesById: Map<String, Voice> = emptyMap()
     private var currentSentences: List<String> = emptyList()
-    private var speechRate: Float = 1.0f
+    private var speechRate: Float = 1.15f
     private var tts: TextToSpeech? = null
 
     init {
