@@ -86,6 +86,8 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
+    private val appUserAgent = "WikiCalmScroll/0.3 (Android; https://github.com/wikiscroll)"
+
     suspend fun fetchRandomSummaryArticle(): Result<WikiArticle> = withContext(Dispatchers.IO) {
         runCatching {
             val summaryJson = httpGet("https://en.wikipedia.org/api/rest_v1/page/random/summary")
@@ -100,11 +102,11 @@ class WikiRepository {
                 ?: "https://en.wikipedia.org/wiki/${title.replace(" ", "_")}"
 
             val imageUrl = summaryObj
-                .optJSONObject("originalimage")
+                .optJSONObject("thumbnail")
                 ?.optString("source")
                 ?.takeIf { it.isNotBlank() }
                 ?: summaryObj
-                    .optJSONObject("thumbnail")
+                    .optJSONObject("originalimage")
                     ?.optString("source")
                     ?.takeIf { it.isNotBlank() }
 
@@ -189,24 +191,45 @@ class WikiRepository {
 
     private fun downloadBitmap(urlString: String): Bitmap? {
         return runCatching {
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                setRequestProperty("User-Agent", "WikiCalmScroll/0.3 (contact@example.com)")
+            val bytes = httpGetBytes(urlString)
+            if (bytes.isEmpty()) return@runCatching null
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > 1200 || bounds.outHeight / sampleSize > 1200) {
+                sampleSize *= 2
             }
-            conn.inputStream.use { stream ->
-                BitmapFactory.decodeStream(stream)
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
             }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
         }.getOrNull()
+    }
+
+    private fun httpGetBytes(urlString: String): ByteArray {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("User-Agent", appUserAgent)
+            setRequestProperty("Accept", "image/*,*/*;q=0.8")
+        }
+        return conn.inputStream.use { it.readBytes() }
     }
 
     private fun httpGet(urlString: String): String {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            setRequestProperty("User-Agent", "WikiCalmScroll/0.3 (contact@example.com)")
+            instanceFollowRedirects = true
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("User-Agent", appUserAgent)
+            setRequestProperty("Accept", "application/json")
         }
         return conn.inputStream.bufferedReader().use { it.readText() }
     }
