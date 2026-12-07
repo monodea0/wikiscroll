@@ -1,6 +1,8 @@
 package com.example.wikiscroll
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -21,32 +23,60 @@ data class TtsVoiceOption(
     val label: String
 )
 
+data class WikiSection(
+    val heading: String,
+    val sentences: List<String>
+)
+
 data class WikiArticle(
     val title: String,
     val description: String,
-    val introSentences: List<String>,
-    val bodySentences: List<String>,
+    val summarySentences: List<String>,
+    val canvasUrl: String?,
+    val canvasBitmap: Bitmap? = null,
+    val fullSections: List<WikiSection> = emptyList(),
+    val isFullArticleLoaded: Boolean = false,
     val sourceUrl: String
 ) {
-    val allSentences: List<String>
-        get() = introSentences + bodySentences
+    val allBodySentences: List<String>
+        get() = fullSections.flatMap { it.sentences }
 }
 
 object SentenceSplitter {
+    private val protectedAbbreviations = listOf(
+        "No." to "No\u0000",
+        "Mr." to "Mr\u0000",
+        "Mrs." to "Mrs\u0000",
+        "Ms." to "Ms\u0000",
+        "Dr." to "Dr\u0000",
+        "Prof." to "Prof\u0000",
+        "St." to "St\u0000",
+        "vs." to "vs\u0000",
+        "etc." to "etc\u0000",
+        "e.g." to "eg\u0000",
+        "i.e." to "ie\u0000"
+    )
+
     fun split(text: String, locale: Locale = Locale.US): List<String> {
-        val cleaned = text.replace(Regex("\\s+"), " ").trim()
-        if (cleaned.isEmpty()) return emptyList()
+        var prepared = text.replace(Regex("\\s+"), " ").trim()
+        if (prepared.isEmpty()) return emptyList()
+
+        for ((abbr, token) in protectedAbbreviations) {
+            prepared = prepared.replace(abbr, token, ignoreCase = false)
+        }
 
         val iterator = BreakIterator.getSentenceInstance(locale)
-        iterator.setText(cleaned)
+        iterator.setText(prepared)
 
         val result = mutableListOf<String>()
         var start = iterator.first()
         var end = iterator.next()
         while (end != BreakIterator.DONE) {
-            val sentence = cleaned.substring(start, end).trim()
-            if (sentence.isNotEmpty()) {
-                result.add(sentence)
+            val restored = prepared.substring(start, end)
+                .replace('\u0000', '.')
+                .trim()
+            if (restored.isNotEmpty()) {
+                result.add(restored)
             }
             start = end
             end = iterator.next()
@@ -56,59 +86,119 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
-    suspend fun fetchRandomArticle(): Result<WikiArticle> = withContext(Dispatchers.IO) {
+    suspend fun fetchRandomSummaryArticle(): Result<WikiArticle> = withContext(Dispatchers.IO) {
         runCatching {
             val summaryJson = httpGet("https://en.wikipedia.org/api/rest_v1/page/random/summary")
             val summaryObj = JSONObject(summaryJson)
             val title = summaryObj.getString("title")
             val description = summaryObj.optString("description", "")
+            val extract = summaryObj.optString("extract", "")
             val pageUrl = summaryObj
                 .optJSONObject("content_urls")
                 ?.optJSONObject("desktop")
                 ?.optString("page")
                 ?: "https://en.wikipedia.org/wiki/${title.replace(" ", "_")}"
 
-            val encodedTitle = URLEncoder.encode(title, "UTF-8")
+            val imageUrl = summaryObj
+                .optJSONObject("originalimage")
+                ?.optString("source")
+                ?.takeIf { it.isNotBlank() }
+                ?: summaryObj
+                    .optJSONObject("thumbnail")
+                    ?.optString("source")
+                    ?.takeIf { it.isNotBlank() }
 
-            // 1. Intro extract
-            val introUrl =
-                "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&format=json&titles=$encodedTitle"
-            val introJson = httpGet(introUrl)
-            val introPages = JSONObject(introJson).getJSONObject("query").getJSONObject("pages")
-            val introKey = introPages.keys().next()
-            val introRaw = introPages.getJSONObject(introKey)
-                .optString("extract", summaryObj.optString("extract", ""))
+            val sentences = SentenceSplitter.split(extract)
+            require(sentences.isNotEmpty()) { "Empty article summary returned." }
 
-            // 2. Full extract (intro + sections)
+            val bitmap = imageUrl?.let { downloadBitmap(it) }
+
+            WikiArticle(
+                title = title,
+                description = description,
+                summarySentences = sentences,
+                canvasUrl = imageUrl,
+                canvasBitmap = bitmap,
+                fullSections = emptyList(),
+                isFullArticleLoaded = false,
+                sourceUrl = pageUrl
+            )
+        }
+    }
+
+    suspend fun fetchFullArticle(article: WikiArticle): Result<WikiArticle> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (article.isFullArticleLoaded && article.fullSections.isNotEmpty()) {
+                return@runCatching article
+            }
+
+            val encodedTitle = URLEncoder.encode(article.title, "UTF-8")
             val fullUrl =
                 "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&format=json&titles=$encodedTitle"
             val fullJson = httpGet(fullUrl)
             val fullPages = JSONObject(fullJson).getJSONObject("query").getJSONObject("pages")
             val fullKey = fullPages.keys().next()
-            val fullRaw = fullPages.getJSONObject(fullKey).optString("extract", introRaw)
+            val fullRaw = fullPages.getJSONObject(fullKey).optString("extract", "")
 
-            val bodyRemainder = if (fullRaw.startsWith(introRaw) && fullRaw.length > introRaw.length) {
-                fullRaw.substring(introRaw.length)
-            } else {
-                ""
-            }
-
-            val introSentences = SentenceSplitter.split(introRaw)
-            val bodySentences = SentenceSplitter.split(bodyRemainder)
-                .filterNot { it.startsWith("==") && it.endsWith("==") }
-
-            require(introSentences.isNotEmpty() || bodySentences.isNotEmpty()) {
-                "Empty article extract returned."
-            }
-
-            WikiArticle(
-                title = title,
-                description = description,
-                introSentences = introSentences,
-                bodySentences = bodySentences,
-                sourceUrl = pageUrl
+            val sections = parseSections(fullRaw, article.summarySentences)
+            article.copy(
+                fullSections = sections,
+                isFullArticleLoaded = true
             )
         }
+    }
+
+    private fun parseSections(rawText: String, fallbackSummary: List<String>): List<WikiSection> {
+        if (rawText.isBlank()) {
+            return listOf(WikiSection("Overview", fallbackSummary))
+        }
+
+        val sectionRegex = Regex("={2,}\\s*([^=]+?)\\s*={2,}")
+        val sections = mutableListOf<WikiSection>()
+        var currentHeading = "Overview"
+        val buffer = StringBuilder()
+
+        var lastIndex = 0
+        for (match in sectionRegex.findAll(rawText)) {
+            val chunkBefore = rawText.substring(lastIndex, match.range.first).trim()
+            if (chunkBefore.isNotEmpty()) {
+                buffer.append(" ").append(chunkBefore)
+            }
+
+            val sentences = SentenceSplitter.split(buffer.toString())
+            if (sentences.isNotEmpty()) {
+                sections.add(WikiSection(currentHeading, sentences))
+            }
+            buffer.clear()
+
+            currentHeading = match.groupValues[1].trim().ifEmpty { "Section" }
+            lastIndex = match.range.last + 1
+        }
+
+        val tail = rawText.substring(lastIndex).trim()
+        if (tail.isNotEmpty()) {
+            buffer.append(" ").append(tail)
+        }
+        val finalSentences = SentenceSplitter.split(buffer.toString())
+        if (finalSentences.isNotEmpty()) {
+            sections.add(WikiSection(currentHeading, finalSentences))
+        }
+
+        return sections.ifEmpty { listOf(WikiSection("Overview", fallbackSummary)) }
+    }
+
+    private fun downloadBitmap(urlString: String): Bitmap? {
+        return runCatching {
+            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "WikiCalmScroll/0.3 (contact@example.com)")
+            }
+            conn.inputStream.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            }
+        }.getOrNull()
     }
 
     private fun httpGet(urlString: String): String {
@@ -116,7 +206,7 @@ class WikiRepository {
             requestMethod = "GET"
             connectTimeout = 8_000
             readTimeout = 8_000
-            setRequestProperty("User-Agent", "WikiCalmScroll/0.2 (contact@example.com)")
+            setRequestProperty("User-Agent", "WikiCalmScroll/0.3 (contact@example.com)")
         }
         return conn.inputStream.bufferedReader().use { it.readText() }
     }
