@@ -1,5 +1,5 @@
 package com.example.wikiscroll
-
+import java.util.Locale
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
