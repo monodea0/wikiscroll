@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -95,6 +96,7 @@ fun WikiCalmCanvasScreen() {
     var currentTab by remember { mutableStateOf(AppTab.FEED) }
 
     var currentArticle by remember { mutableStateOf<WikiArticle?>(null) }
+    val seenUrls = remember { mutableStateListOf<String>() }
     val prefetchQueue = remember { mutableStateListOf<WikiArticle>() }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -108,7 +110,9 @@ fun WikiCalmCanvasScreen() {
     var reaction by remember { mutableStateOf(ReactionState.NONE) }
     val savedArticles = remember { mutableStateListOf<WikiArticle>() }
     val downloadedArticles = remember { mutableStateListOf<WikiArticle>() }
+    var batchSize by remember { mutableIntStateOf(3) }
     var isBatchDownloading by remember { mutableStateOf(false) }
+    var batchProgressText by remember { mutableStateOf<String?>(null) }
 
     val activeSentenceIndex by speechEngine.activeSentenceIndex.collectAsState()
     val isSpeaking by speechEngine.isSpeaking.collectAsState()
@@ -122,21 +126,26 @@ fun WikiCalmCanvasScreen() {
     val isFullDragging by fullArticleListState.interactionSource.collectIsDraggedAsState()
 
     val density = LocalDensity.current
-    val nextArticlePullThresholdPx = with(density) { 90.dp.toPx() }
-    val sideSwipeThresholdPx = with(density) { 110.dp.toPx() }
-    var bottomNextPullPx by remember { mutableFloatStateOf(0f) }
+    val sideSwipeThresholdPx = with(density) { 105.dp.toPx() }
     var horizontalDragPx by remember { mutableFloatStateOf(0f) }
+    var nextGateDragPx by remember { mutableFloatStateOf(0f) }
 
     val atSummaryBottom by remember {
         derivedStateOf {
             summaryScrollState.maxValue == 0 ||
-                summaryScrollState.value >= summaryScrollState.maxValue - 4
+                summaryScrollState.value >= summaryScrollState.maxValue - 12
         }
     }
 
     val hasLongSummary by remember {
         derivedStateOf {
             summaryScrollState.maxValue > with(density) { 140.dp.toPx() }
+        }
+    }
+
+    fun markSeen(url: String) {
+        if (url !in seenUrls) {
+            seenUrls.add(url)
         }
     }
 
@@ -157,12 +166,13 @@ fun WikiCalmCanvasScreen() {
     fun topUpPrefetchQueue() {
         scope.launch {
             var attempts = 0
-            while (prefetchQueue.size < 3 && attempts < 10) {
+            while (prefetchQueue.size < 3 && attempts < 12) {
                 attempts++
                 repository.fetchRandomSummaryArticle().onSuccess { nextItem ->
-                    if (nextItem.sourceUrl != currentArticle?.sourceUrl &&
-                        prefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }
-                    ) {
+                    val alreadyKnown = nextItem.sourceUrl == currentArticle?.sourceUrl ||
+                        nextItem.sourceUrl in seenUrls ||
+                        prefetchQueue.any { it.sourceUrl == nextItem.sourceUrl }
+                    if (!alreadyKnown) {
                         prefetchQueue.add(nextItem)
                         enrichInBackground(nextItem, updateCurrentIfMatch = false)
                     }
@@ -173,12 +183,13 @@ fun WikiCalmCanvasScreen() {
 
     fun activateArticle(next: WikiArticle, autoPlay: Boolean = true) {
         speechEngine.pauseOrStop()
+        markSeen(next.sourceUrl)
         currentArticle = next
         readingFullArticle = false
         reaction = ReactionState.NONE
         autoScrollEnabled = true
-        bottomNextPullPx = 0f
         horizontalDragPx = 0f
+        nextGateDragPx = 0f
         isLoading = false
         errorMessage = null
 
@@ -200,9 +211,13 @@ fun WikiCalmCanvasScreen() {
     fun advanceToNextArticle(autoPlay: Boolean = true) {
         scope.launch {
             speechEngine.pauseOrStop()
-            bottomNextPullPx = 0f
             horizontalDragPx = 0f
+            nextGateDragPx = 0f
             readingFullArticle = false
+
+            while (prefetchQueue.isNotEmpty() && prefetchQueue.first().sourceUrl in seenUrls) {
+                prefetchQueue.removeAt(0)
+            }
 
             if (prefetchQueue.isNotEmpty()) {
                 val next = prefetchQueue.removeAt(0)
@@ -225,8 +240,8 @@ fun WikiCalmCanvasScreen() {
         val active = currentArticle ?: return
         readingFullArticle = true
         autoScrollEnabled = true
-        bottomNextPullPx = 0f
         horizontalDragPx = 0f
+        nextGateDragPx = 0f
 
         scope.launch {
             fullArticleListState.scrollToItem(0)
@@ -266,72 +281,70 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    fun batchDownloadQueueAndSaved(batchCount: Int = 3) {
+    // Grabs unseen articles (not currently viewed, not seen, and not already downloaded) and caches them
+    fun batchDownloadUnseen(count: Int) {
         if (isBatchDownloading) return
+        val targetCount = count.coerceIn(1, 15)
         scope.launch {
             isBatchDownloading = true
+            batchProgressText = "0/$targetCount"
             try {
-                val candidates = buildList {
-                    currentArticle?.let { add(it) }
-                    addAll(savedArticles)
-                    addAll(prefetchQueue.take(batchCount))
-                }.distinctBy { it.sourceUrl }
+                var added = 0
+                var attempts = 0
+                val maxAttempts = targetCount * 8
 
-                val toDownload = candidates
-                    .filterNot { cand -> downloadedArticles.any { it.sourceUrl == cand.sourceUrl } }
-                    .take(batchCount.coerceAtLeast(1))
+                // First pull any unseen, undownloaded items already in the prefetch buffer
+                val bufferedCandidates = prefetchQueue.filter { item ->
+                    item.sourceUrl != currentArticle?.sourceUrl &&
+                        item.sourceUrl !in seenUrls &&
+                        downloadedArticles.none { it.sourceUrl == item.sourceUrl }
+                }
 
-                if (toDownload.isEmpty()) {
-                    repeat(batchCount) {
-                        repository.fetchRandomSummaryArticle().onSuccess { fetched ->
+                for (cand in bufferedCandidates) {
+                    if (added >= targetCount) break
+                    val full = if (cand.isFullArticleLoaded) {
+                        cand
+                    } else {
+                        repository.fetchFullArticle(cand).getOrElse { cand }
+                    }.copy(isDownloaded = true)
+
+                    if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                        downloadedArticles.add(0, full)
+                        added++
+                        batchProgressText = "$added/$targetCount"
+                    }
+                }
+
+                // Fetch fresh unseen articles for whatever remains
+                while (added < targetCount && attempts < maxAttempts) {
+                    attempts++
+                    repository.fetchRandomSummaryArticle().onSuccess { fetched ->
+                        val isAlreadySeenOrCurrent = fetched.sourceUrl == currentArticle?.sourceUrl ||
+                            fetched.sourceUrl in seenUrls
+                        val isAlreadyDownloaded = downloadedArticles.any { it.sourceUrl == fetched.sourceUrl }
+
+                        if (!isAlreadySeenOrCurrent && !isAlreadyDownloaded) {
                             val full = repository.fetchFullArticle(fetched).getOrElse { fetched }
                                 .copy(isDownloaded = true)
-                            if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
-                                downloadedArticles.add(0, full)
-                            }
-                        }
-                    }
-                } else {
-                    for (item in toDownload) {
-                        val full = if (item.isFullArticleLoaded) {
-                            item
-                        } else {
-                            repository.fetchFullArticle(item).getOrElse { item }
-                        }.copy(isDownloaded = true)
-
-                        if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
                             downloadedArticles.add(0, full)
+                            added++
+                            batchProgressText = "$added/$targetCount"
                         }
                     }
                 }
             } finally {
                 isBatchDownloading = false
+                batchProgressText = null
             }
         }
     }
 
-    // Smooth vertical scroll: once at the bottom of the summary, pulling up advances to the next article
-    val nextArticleScrollConnection = remember(atSummaryBottom) {
+    // Advancing to next article when scrolling/flinging upward while already at the bottom
+    val scrollToNextConnection = remember(atSummaryBottom) {
         object : NestedScrollConnection {
-            override fun onPostScroll(
-                consumed: Offset,
-                available: Offset,
-                source: NestedScrollSource
-            ): Offset {
-                if (atSummaryBottom && source == NestedScrollSource.Drag && available.y < 0f) {
-                    bottomNextPullPx += (-available.y)
-                } else if (available.y > 0f && bottomNextPullPx > 0f) {
-                    bottomNextPullPx = (bottomNextPullPx - available.y).coerceAtLeast(0f)
-                }
-                return Offset.Zero
-            }
-
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                if (atSummaryBottom && bottomNextPullPx >= nextArticlePullThresholdPx) {
-                    bottomNextPullPx = 0f
+                if (atSummaryBottom && available.y < -250f) {
                     advanceToNextArticle(autoPlay = true)
-                } else {
-                    bottomNextPullPx = 0f
                 }
                 return Velocity.Zero
             }
@@ -427,8 +440,8 @@ fun WikiCalmCanvasScreen() {
                         AssistChip(
                             onClick = {
                                 readingFullArticle = false
-                                bottomNextPullPx = 0f
                                 horizontalDragPx = 0f
+                                nextGateDragPx = 0f
                                 currentArticle?.let {
                                     if (isTtsReady) speechEngine.speakFrom(it.summarySentences, 0)
                                 }
@@ -549,7 +562,7 @@ fun WikiCalmCanvasScreen() {
                                                 }
                                             )
                                         }
-                                        .nestedScroll(nextArticleScrollConnection)
+                                        .nestedScroll(scrollToNextConnection)
                                         .verticalScroll(summaryScrollState)
                                         .padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -641,25 +654,58 @@ fun WikiCalmCanvasScreen() {
                                         )
                                     }
 
-                                    if (atSummaryBottom) {
-                                        val nextReady = bottomNextPullPx >= nextArticlePullThresholdPx
-                                        Surface(
-                                            color = WikiPalette.Surface,
-                                            shape = RoundedCornerShape(16.dp),
+                                    // Bottom advance trigger: tap or drag/scroll past bottom to load next article
+                                    Surface(
+                                        color = if (nextGateDragPx > 60f) WikiPalette.HighlightBg else WikiPalette.Surface,
+                                        shape = RoundedCornerShape(18.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp)
+                                            .clip(RoundedCornerShape(18.dp))
+                                            .pointerInput(article.sourceUrl) {
+                                                detectVerticalDragGestures(
+                                                    onDragStart = { nextGateDragPx = 0f },
+                                                    onDragCancel = { nextGateDragPx = 0f },
+                                                    onDragEnd = {
+                                                        if (nextGateDragPx > 60f) {
+                                                            advanceToNextArticle(autoPlay = true)
+                                                        }
+                                                        nextGateDragPx = 0f
+                                                    },
+                                                    onVerticalDrag = { _, dragAmount ->
+                                                        if (dragAmount < 0f) {
+                                                            nextGateDragPx += (-dragAmount)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                            .clickable { advanceToNextArticle(autoPlay = true) }
+                                    ) {
+                                        Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(top = 8.dp)
+                                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = if (nextReady) {
-                                                    "Release for Next Article"
-                                                } else {
-                                                    "Scroll/pull up for Next Article · Swipe sideways for Full Article"
-                                                },
-                                                color = if (nextReady) WikiPalette.Accent else WikiPalette.TextDimmed,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.padding(14.dp)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Next Article",
+                                                    color = WikiPalette.Accent,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = "Tap, scroll past end, or swipe sideways for full article",
+                                                    color = WikiPalette.TextDimmed,
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowForward,
+                                                contentDescription = "Next Article",
+                                                tint = WikiPalette.Accent,
+                                                modifier = Modifier.size(20.dp)
                                             )
                                         }
                                     }
@@ -873,31 +919,48 @@ fun WikiCalmCanvasScreen() {
                         modifier = Modifier.fillMaxSize()
                     ) {
                         item(key = "downloads_header") {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = "DOWNLOADS (${downloadedArticles.size})",
-                                    color = WikiPalette.Accent,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.4.sp
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "DOWNLOADS (${downloadedArticles.size})",
+                                        color = WikiPalette.Accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.4.sp
+                                    )
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TextButton(
-                                        onClick = { batchDownloadQueueAndSaved(batchCount = 3) },
+                                        onClick = { batchDownloadUnseen(batchSize) },
                                         enabled = !isBatchDownloading,
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                     ) {
                                         Text(
-                                            text = if (isBatchDownloading) "Batching..." else "Batch Download (3)",
+                                            text = if (isBatchDownloading) {
+                                                "Caching ${batchProgressText ?: ""}..."
+                                            } else {
+                                                "Cache $batchSize New"
+                                            },
                                             color = WikiPalette.Accent,
                                             fontSize = 12.sp
+                                        )
+                                    }
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(3, 5, 10).forEach { countOption ->
+                                        FilterChip(
+                                            selected = batchSize == countOption,
+                                            onClick = { batchSize = countOption },
+                                            label = { Text("$countOption articles", fontSize = 12.sp) }
                                         )
                                     }
                                 }
@@ -907,7 +970,7 @@ fun WikiCalmCanvasScreen() {
                         if (downloadedArticles.isEmpty()) {
                             item(key = "empty_downloads") {
                                 Text(
-                                    text = "No downloaded articles yet. Tap Batch Download (3) or the download icon on an entry.",
+                                    text = "No cached articles yet. Choose how many new articles you want and tap Cache New to grab unseen ones for later.",
                                     color = WikiPalette.TextDimmed,
                                     fontSize = 14.sp
                                 )
@@ -916,7 +979,7 @@ fun WikiCalmCanvasScreen() {
                             itemsIndexed(downloadedArticles, key = { _, it -> "dl_${it.sourceUrl}" }) { _, item ->
                                 ShelfArticleCard(
                                     article = item,
-                                    badge = "DOWNLOADED",
+                                    badge = "CACHED FOR LATER",
                                     onOpen = {
                                         currentTab = AppTab.FEED
                                         activateArticle(item, autoPlay = true)
