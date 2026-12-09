@@ -11,12 +11,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.text.BreakIterator
 import java.util.Locale
+import kotlin.math.pow
+import kotlin.random.Random
 
 data class TtsVoiceOption(
     val id: String,
@@ -32,6 +38,7 @@ data class WikiArticle(
     val title: String,
     val description: String,
     val summarySentences: List<String>,
+    val tags: List<String> = emptyList(),
     val canvasUrl: String?,
     val canvasBitmap: Bitmap? = null,
     val fullSections: List<WikiSection> = emptyList(),
@@ -41,6 +48,215 @@ data class WikiArticle(
 ) {
     val allBodySentences: List<String>
         get() = fullSections.flatMap { it.sentences }
+}
+
+/**
+ * Tracks tag preferences with exponential daily decay (0.95^days).
+ */
+class TagAffinityEngine(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "wikiscroll_tag_affinity",
+        Context.MODE_PRIVATE
+    )
+
+    companion object {
+        private const val DECAY_PER_DAY = 0.95
+        private const val MILLIS_PER_DAY = 86_400_000.0
+        private const val KEY_STATE = "tag_weights_json"
+    }
+
+    private data class TagEntry(val weight: Double, val updatedAt: Long)
+
+    private fun loadMap(now: Long = System.currentTimeMillis()): MutableMap<String, TagEntry> {
+        val raw = prefs.getString(KEY_STATE, null) ?: return mutableMapOf()
+        val result = mutableMapOf<String, TagEntry>()
+        runCatching {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val tag = keys.next()
+                val item = obj.getJSONObject(tag)
+                val storedWeight = item.getDouble("w")
+                val updatedAt = item.getLong("t")
+                val elapsedDays = ((now - updatedAt).coerceAtLeast(0L)) / MILLIS_PER_DAY
+                val decayed = storedWeight * DECAY_PER_DAY.pow(elapsedDays)
+                if (kotlin.math.abs(decayed) > 0.01) {
+                    result[tag] = TagEntry(decayed, now)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun saveMap(map: Map<String, TagEntry>) {
+        val root = JSONObject()
+        for ((tag, entry) in map) {
+            if (kotlin.math.abs(entry.weight) > 0.01) {
+                root.put(
+                    tag,
+                    JSONObject()
+                        .put("w", entry.weight)
+                        .put("t", entry.updatedAt)
+                )
+            }
+        }
+        prefs.edit().putString(KEY_STATE, root.toString()).apply()
+    }
+
+    fun applySignal(tags: List<String>, delta: Double) {
+        if (tags.isEmpty() || delta == 0.0) return
+        val now = System.currentTimeMillis()
+        val map = loadMap(now)
+        for (rawTag in tags) {
+            val tag = rawTag.trim().lowercase(Locale.US)
+            if (tag.isEmpty()) continue
+            val current = map[tag]?.weight ?: 0.0
+            val updated = (current + delta).coerceIn(-15.0, 15.0)
+            map[tag] = TagEntry(updated, now)
+        }
+        saveMap(map)
+    }
+
+    fun scoreArticle(tags: List<String>): Double {
+        if (tags.isEmpty()) return 0.0
+        val map = loadMap()
+        if (map.isEmpty()) return 0.0
+        return tags.sumOf { rawTag ->
+            map[rawTag.trim().lowercase(Locale.US)]?.weight ?: 0.0
+        }
+    }
+
+    fun topPositiveTags(limit: Int = 5): List<Pair<String, Double>> {
+        return loadMap()
+            .filterValues { it.weight > 0.05 }
+            .entries
+            .sortedByDescending { it.value.weight }
+            .take(limit)
+            .map { it.key to it.value.weight }
+    }
+}
+
+/**
+ * Persists downloaded articles + canvas images to app internal storage for full offline access.
+ */
+class OfflineCacheStore(context: Context) {
+    private val cacheDir = File(context.applicationContext.filesDir, "offline_articles").apply {
+        if (!exists()) mkdirs()
+    }
+
+    private fun keyForUrl(url: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    suspend fun saveArticle(article: WikiArticle) = withContext(Dispatchers.IO) {
+        runCatching {
+            val id = keyForUrl(article.sourceUrl)
+            val jsonFile = File(cacheDir, "$id.json")
+            val imgFile = File(cacheDir, "$id.jpg")
+
+            article.canvasBitmap?.let { bmp ->
+                FileOutputStream(imgFile).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                }
+            }
+
+            val sectionsArr = JSONArray()
+            for (sec in article.fullSections) {
+                val sentArr = JSONArray()
+                sec.sentences.forEach { sentArr.put(it) }
+                sectionsArr.put(
+                    JSONObject()
+                        .put("heading", sec.heading)
+                        .put("sentences", sentArr)
+                )
+            }
+
+            val summaryArr = JSONArray().apply {
+                article.summarySentences.forEach { put(it) }
+            }
+            val tagsArr = JSONArray().apply {
+                article.tags.forEach { put(it) }
+            }
+
+            val root = JSONObject()
+                .put("title", article.title)
+                .put("description", article.description)
+                .put("summarySentences", summaryArr)
+                .put("tags", tagsArr)
+                .put("canvasUrl", article.canvasUrl ?: "")
+                .put("fullSections", sectionsArr)
+                .put("isFullArticleLoaded", article.isFullArticleLoaded)
+                .put("sourceUrl", article.sourceUrl)
+                .put("savedAt", System.currentTimeMillis())
+
+            jsonFile.writeText(root.toString())
+        }
+    }
+
+    suspend fun removeArticle(sourceUrl: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val id = keyForUrl(sourceUrl)
+            File(cacheDir, "$id.json").delete()
+            File(cacheDir, "$id.jpg").delete()
+        }
+    }
+
+    suspend fun loadAllArticles(): List<WikiArticle> = withContext(Dispatchers.IO) {
+        val files = cacheDir.listFiles { f -> f.extension == "json" }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return@withContext emptyList()
+
+        files.mapNotNull { jsonFile ->
+            runCatching {
+                val root = JSONObject(jsonFile.readText())
+                val id = jsonFile.nameWithoutExtension
+                val imgFile = File(cacheDir, "$id.jpg")
+                val bitmap = if (imgFile.exists()) {
+                    BitmapFactory.decodeFile(imgFile.absolutePath)
+                } else {
+                    null
+                }
+
+                val summaryArr = root.getJSONArray("summarySentences")
+                val summary = List(summaryArr.length()) { i -> summaryArr.getString(i) }
+
+                val tagsArr = root.optJSONArray("tags")
+                val tags = if (tagsArr != null) {
+                    List(tagsArr.length()) { i -> tagsArr.getString(i) }
+                } else {
+                    emptyList()
+                }
+
+                val sectionsArr = root.optJSONArray("fullSections")
+                val sections = if (sectionsArr != null) {
+                    List(sectionsArr.length()) { i ->
+                        val secObj = sectionsArr.getJSONObject(i)
+                        val sArr = secObj.getJSONArray("sentences")
+                        WikiSection(
+                            heading = secObj.getString("heading"),
+                            sentences = List(sArr.length()) { j -> sArr.getString(j) }
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+
+                WikiArticle(
+                    title = root.getString("title"),
+                    description = root.optString("description", ""),
+                    summarySentences = summary,
+                    tags = tags,
+                    canvasUrl = root.optString("canvasUrl").takeIf { it.isNotBlank() },
+                    canvasBitmap = bitmap,
+                    fullSections = sections,
+                    isFullArticleLoaded = root.optBoolean("isFullArticleLoaded", sections.isNotEmpty()),
+                    isDownloaded = true,
+                    sourceUrl = root.getString("sourceUrl")
+                )
+            }.getOrNull()
+        }
+    }
 }
 
 object SentenceSplitter {
@@ -87,7 +303,29 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
-    private val appUserAgent = "WikiCalmScroll/0.3 (Android; https://github.com/wikiscroll)"
+    private val appUserAgent = "WikiCalmScroll/0.4 (Android; https://github.com/wikiscroll)"
+
+    suspend fun fetchRankedRandomSummaryArticle(
+        affinityEngine: TagAffinityEngine,
+        excludedUrls: Set<String>
+    ): Result<WikiArticle> = withContext(Dispatchers.IO) {
+        runCatching {
+            val candidates = mutableListOf<WikiArticle>()
+            repeat(3) {
+                fetchRandomSummaryArticle().onSuccess { art ->
+                    if (art.sourceUrl !in excludedUrls && candidates.none { it.sourceUrl == art.sourceUrl }) {
+                        candidates.add(art)
+                    }
+                }
+            }
+            require(candidates.isNotEmpty()) { "Unable to fetch article candidates." }
+
+            // Rank by decayed tag affinity + slight exploration jitter so discovery stays fresh
+            candidates.maxBy { candidate ->
+                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-0.35, 0.35)
+            }
+        }
+    }
 
     suspend fun fetchRandomSummaryArticle(): Result<WikiArticle> = withContext(Dispatchers.IO) {
         runCatching {
@@ -114,12 +352,14 @@ class WikiRepository {
             val sentences = SentenceSplitter.split(extract)
             require(sentences.isNotEmpty()) { "Empty article summary returned." }
 
+            val tags = fetchCategoryTags(title, description)
             val bitmap = imageUrl?.let { downloadBitmap(it) }
 
             WikiArticle(
                 title = title,
                 description = description,
                 summarySentences = sentences,
+                tags = tags,
                 canvasUrl = imageUrl,
                 canvasBitmap = bitmap,
                 fullSections = emptyList(),
@@ -128,6 +368,46 @@ class WikiRepository {
                 sourceUrl = pageUrl
             )
         }
+    }
+
+    private fun fetchCategoryTags(title: String, description: String): List<String> {
+        val tags = linkedSetOf<String>()
+
+        // Extract meaningful keywords from short description
+        val stopWords = setOf("the", "and", "for", "with", "from", "that", "this", "was", "are", "born")
+        description.lowercase(Locale.US)
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 4 && it !in stopWords }
+            .take(4)
+            .forEach { tags.add(it) }
+
+        // Fetch visible Wikipedia categories as topic tags
+        runCatching {
+            val encodedTitle = URLEncoder.encode(title, "UTF-8")
+            val catUrl =
+                "https://en.wikipedia.org/w/api.php?action=query&prop=categories&clshow=!hidden&cllimit=8&format=json&titles=$encodedTitle"
+            val catJson = httpGet(catUrl)
+            val pages = JSONObject(catJson).getJSONObject("query").getJSONObject("pages")
+            val key = pages.keys().next()
+            val catArr = pages.getJSONObject(key).optJSONArray("categories")
+            if (catArr != null) {
+                for (i in 0 until catArr.length()) {
+                    val rawCat = catArr.getJSONObject(i).optString("title", "")
+                        .removePrefix("Category:")
+                        .trim()
+                        .lowercase(Locale.US)
+                    if (rawCat.isNotBlank() &&
+                        !rawCat.startsWith("articles ") &&
+                        !rawCat.startsWith("cs1 ") &&
+                        !rawCat.startsWith("webarchive ")
+                    ) {
+                        tags.add(rawCat)
+                    }
+                }
+            }
+        }
+
+        return tags.take(8).toList()
     }
 
     suspend fun fetchFullArticle(article: WikiArticle): Result<WikiArticle> = withContext(Dispatchers.IO) {
@@ -373,3 +653,4 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
         tts = null
     }
 }
+
