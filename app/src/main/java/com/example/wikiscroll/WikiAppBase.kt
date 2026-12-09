@@ -1,7 +1,8 @@
-
 package com.example.wikiscroll
 
+import android.content.Intent
 import android.graphics.Bitmap
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
@@ -29,7 +30,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -98,6 +98,7 @@ fun WikiCalmCanvasScreen() {
     var currentTab by remember { mutableStateOf(AppTab.FEED) }
 
     var currentArticle by remember { mutableStateOf<WikiArticle?>(null) }
+    val backStack = remember { mutableStateListOf<WikiArticle>() }
     val seenUrls = remember { mutableStateListOf<String>() }
     val prefetchQueue = remember { mutableStateListOf<WikiArticle>() }
     var isLoading by remember { mutableStateOf(true) }
@@ -116,6 +117,7 @@ fun WikiCalmCanvasScreen() {
     var batchSize by remember { mutableIntStateOf(3) }
     var isBatchDownloading by remember { mutableStateOf(false) }
     var batchProgressText by remember { mutableStateOf<String?>(null) }
+    var affinityRefreshTick by remember { mutableIntStateOf(0) }
 
     val activeSentenceIndex by speechEngine.activeSentenceIndex.collectAsState()
     val isSpeaking by speechEngine.isSpeaking.collectAsState()
@@ -170,7 +172,7 @@ fun WikiCalmCanvasScreen() {
     fun topUpPrefetchQueue() {
         scope.launch {
             var attempts = 0
-            while (prefetchQueue.size < 3 && attempts < 8) {
+            while (prefetchQueue.size < 3 && attempts < 10) {
                 attempts++
                 val excluded = buildSet {
                     currentArticle?.sourceUrl?.let { add(it) }
@@ -187,7 +189,20 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    fun activateArticle(next: WikiArticle, autoPlay: Boolean = true, offlineMode: Boolean = false) {
+    fun activateArticle(
+        next: WikiArticle,
+        autoPlay: Boolean = true,
+        offlineMode: Boolean = false,
+        pushCurrentToBackStack: Boolean = false
+    ) {
+        if (pushCurrentToBackStack) {
+            currentArticle?.let { prev ->
+                if (prev.sourceUrl != next.sourceUrl) {
+                    backStack.add(prev)
+                }
+            }
+        }
+
         speechEngine.pauseOrStop()
         markSeen(next.sourceUrl)
         currentArticle = next
@@ -217,6 +232,17 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    fun returnToPreviousArticle() {
+        if (backStack.isEmpty()) return
+        val previous = backStack.removeAt(backStack.lastIndex)
+        activateArticle(
+            next = previous,
+            autoPlay = isTtsReady,
+            offlineMode = previous.isDownloaded,
+            pushCurrentToBackStack = false
+        )
+    }
+
     fun advanceToNextArticle(autoPlay: Boolean = true) {
         scope.launch {
             speechEngine.pauseOrStop()
@@ -230,7 +256,12 @@ fun WikiCalmCanvasScreen() {
 
             if (prefetchQueue.isNotEmpty()) {
                 val next = prefetchQueue.removeAt(0)
-                activateArticle(next, autoPlay = autoPlay, offlineMode = false)
+                activateArticle(
+                    next = next,
+                    autoPlay = autoPlay,
+                    offlineMode = false,
+                    pushCurrentToBackStack = currentArticle != null
+                )
                 topUpPrefetchQueue()
             } else {
                 isLoading = true
@@ -241,14 +272,23 @@ fun WikiCalmCanvasScreen() {
                 }
                 repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded)
                     .onSuccess { fetched ->
-                        activateArticle(fetched, autoPlay = autoPlay, offlineMode = false)
+                        activateArticle(
+                            next = fetched,
+                            autoPlay = autoPlay,
+                            offlineMode = false,
+                            pushCurrentToBackStack = currentArticle != null
+                        )
                     }
                     .onFailure { err ->
-                        // Offline fallback: serve from cached offline articles if network is unavailable
                         val cachedUnseen = downloadedArticles.firstOrNull { it.sourceUrl != currentArticle?.sourceUrl }
                             ?: downloadedArticles.firstOrNull()
                         if (cachedUnseen != null) {
-                            activateArticle(cachedUnseen, autoPlay = autoPlay, offlineMode = true)
+                            activateArticle(
+                                next = cachedUnseen,
+                                autoPlay = autoPlay,
+                                offlineMode = true,
+                                pushCurrentToBackStack = currentArticle != null
+                            )
                         } else {
                             isLoading = false
                             errorMessage = err.message ?: "Offline and no cached articles available."
@@ -286,19 +326,32 @@ fun WikiCalmCanvasScreen() {
         reaction = next
 
         val oldDelta = when (previous) {
-            ReactionState.LIKED -> 1.0
-            ReactionState.DISLIKED -> -1.2
+            ReactionState.LIKED -> TagAffinityEngine.LIKE_WEIGHT
+            ReactionState.DISLIKED -> TagAffinityEngine.DISLIKE_WEIGHT
             ReactionState.NONE -> 0.0
         }
         val newDelta = when (next) {
-            ReactionState.LIKED -> 1.0
-            ReactionState.DISLIKED -> -1.2
+            ReactionState.LIKED -> TagAffinityEngine.LIKE_WEIGHT
+            ReactionState.DISLIKED -> TagAffinityEngine.DISLIKE_WEIGHT
             ReactionState.NONE -> 0.0
         }
         val netDelta = newDelta - oldDelta
         if (netDelta != 0.0) {
             affinityEngine.applySignal(article.tags, netDelta)
+            affinityRefreshTick++
         }
+    }
+
+    fun toggleSaveArticle(article: WikiArticle) {
+        val exists = savedArticles.any { it.sourceUrl == article.sourceUrl }
+        if (exists) {
+            savedArticles.removeAll { it.sourceUrl == article.sourceUrl }
+            affinityEngine.applySignal(article.tags, -TagAffinityEngine.SAVE_WEIGHT)
+        } else {
+            savedArticles.add(0, article)
+            affinityEngine.applySignal(article.tags, TagAffinityEngine.SAVE_WEIGHT)
+        }
+        affinityRefreshTick++
     }
 
     fun toggleDownloadArticle(target: WikiArticle) {
@@ -395,7 +448,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    // Load persisted offline cache from disk first, then start feed
     LaunchedEffect(Unit) {
         val persisted = cacheStore.loadAllArticles()
         if (persisted.isNotEmpty()) {
@@ -476,7 +528,7 @@ fun WikiCalmCanvasScreen() {
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = currentTab.title,
@@ -486,13 +538,18 @@ fun WikiCalmCanvasScreen() {
                         fontWeight = FontWeight.Bold
                     )
 
-                    if (currentTab == AppTab.FEED && isOfflineFallback) {
-                        Text(
-                            text = "OFFLINE",
-                            color = WikiPalette.Accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp
+                    if (currentTab == AppTab.FEED && backStack.isNotEmpty()) {
+                        AssistChip(
+                            onClick = { returnToPreviousArticle() },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronLeft,
+                                    contentDescription = "Previous Article",
+                                    tint = WikiPalette.Accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            label = { Text("Previous", color = WikiPalette.Accent) }
                         )
                     }
 
@@ -671,13 +728,7 @@ fun WikiCalmCanvasScreen() {
                                             icon = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                                             contentDescription = "Save",
                                             active = isSaved,
-                                            onClick = {
-                                                if (isSaved) {
-                                                    savedArticles.removeAll { it.sourceUrl == article.sourceUrl }
-                                                } else {
-                                                    savedArticles.add(0, article)
-                                                }
-                                            }
+                                            onClick = { toggleSaveArticle(article) }
                                         )
 
                                         IconOnlyActionButton(
@@ -862,6 +913,7 @@ fun WikiCalmCanvasScreen() {
                                 }
                             }
 
+                            // Expandable TTS Voice & Speed Popover (includes System Default Voice)
                             AnimatedVisibility(
                                 visible = ttsExpanded,
                                 modifier = Modifier
@@ -872,7 +924,7 @@ fun WikiCalmCanvasScreen() {
                                     color = WikiPalette.Elevated,
                                     shape = RoundedCornerShape(22.dp),
                                     tonalElevation = 8.dp,
-                                    modifier = Modifier.widthIn(min = 210.dp, max = 270.dp)
+                                    modifier = Modifier.widthIn(min = 220.dp, max = 290.dp)
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(14.dp),
@@ -908,46 +960,42 @@ fun WikiCalmCanvasScreen() {
                                         }
 
                                         Text(
-                                            text = "Voice",
+                                            text = "Voice (System Default + Installed)",
                                             color = WikiPalette.TextDimmed,
                                             fontSize = 12.sp
                                         )
 
-                                        if (voices.isEmpty()) {
-                                            Text(
-                                                text = "Default system voice",
-                                                color = WikiPalette.TextPrimary,
-                                                fontSize = 13.sp
-                                            )
-                                        } else {
-                                            voices.take(5).forEach { voice ->
-                                                val isSelected = voice.id == selectedVoiceId
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(12.dp))
-                                                        .background(
-                                                            if (isSelected) WikiPalette.HighlightBg
-                                                            else Color.Transparent
-                                                        )
-                                                        .clickable { speechEngine.setVoice(voice.id) }
-                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.RecordVoiceOver,
-                                                        contentDescription = null,
-                                                        tint = if (isSelected) WikiPalette.Accent else WikiPalette.TextDimmed,
-                                                        modifier = Modifier.size(16.dp)
+                                        voices.take(6).forEach { voice ->
+                                            val isSelected = voice.id == selectedVoiceId
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(
+                                                        if (isSelected) WikiPalette.HighlightBg
+                                                        else Color.Transparent
                                                     )
-                                                    Text(
-                                                        text = voice.label,
-                                                        color = if (isSelected) WikiPalette.Accent else WikiPalette.TextPrimary,
-                                                        fontSize = 13.sp,
-                                                        maxLines = 1
-                                                    )
-                                                }
+                                                    .clickable { speechEngine.setVoice(voice.id) }
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (voice.isSystemDefault) {
+                                                        Icons.Rounded.PhoneAndroid
+                                                    } else {
+                                                        Icons.Rounded.RecordVoiceOver
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = if (isSelected) WikiPalette.Accent else WikiPalette.TextDimmed,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = voice.label,
+                                                    color = if (isSelected) WikiPalette.Accent else WikiPalette.TextPrimary,
+                                                    fontSize = 13.sp,
+                                                    maxLines = 1
+                                                )
                                             }
                                         }
                                     }
@@ -1027,7 +1075,12 @@ fun WikiCalmCanvasScreen() {
                                     badge = "AVAILABLE OFFLINE",
                                     onOpen = {
                                         currentTab = AppTab.FEED
-                                        activateArticle(item, autoPlay = true, offlineMode = true)
+                                        activateArticle(
+                                            next = item,
+                                            autoPlay = true,
+                                            offlineMode = true,
+                                            pushCurrentToBackStack = currentArticle != null
+                                        )
                                     },
                                     onRemove = { toggleDownloadArticle(item) }
                                 )
@@ -1060,11 +1113,14 @@ fun WikiCalmCanvasScreen() {
                                     badge = null,
                                     onOpen = {
                                         currentTab = AppTab.FEED
-                                        activateArticle(item, autoPlay = true, offlineMode = item.isDownloaded)
+                                        activateArticle(
+                                            next = item,
+                                            autoPlay = true,
+                                            offlineMode = item.isDownloaded,
+                                            pushCurrentToBackStack = currentArticle != null
+                                        )
                                     },
-                                    onRemove = {
-                                        savedArticles.removeAll { it.sourceUrl == item.sourceUrl }
-                                    }
+                                    onRemove = { toggleSaveArticle(item) }
                                 )
                             }
                         }
@@ -1072,31 +1128,190 @@ fun WikiCalmCanvasScreen() {
                 }
 
                 AppTab.SETTINGS -> {
-                    val topTags = remember(currentTab) { affinityEngine.topPositiveTags(6) }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 24.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    val rankedTags = remember(currentTab, affinityRefreshTick) {
+                        affinityEngine.topRankedTags(8)
+                    }
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 120.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize()
                     ) {
-                        SettingsHubCard(
-                            title = "Tag Affinity (0.95/day Decay)",
-                            subtitle = if (topTags.isEmpty()) {
-                                "Like or dislike articles to train your personal tag weights."
-                            } else {
-                                topTags.joinToString(" · ") { (tag, w) ->
-                                    "$tag (${String.format(Locale.US, "+%.2f", w)})"
+                        item(key = "tts_settings") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Voice & Text-to-Speech",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Switch between your phone's System Default voice or installed voices, or open Android TTS settings to install higher-quality voices.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 13.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                speechEngine.setVoice(AndroidTtsSpeechEngine.SYSTEM_DEFAULT_VOICE_ID)
+                                            }
+                                        ) {
+                                            Text("Use System Default")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val intent = Intent("com.android.settings.TTS_SETTINGS")
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                runCatching { context.startActivity(intent) }
+                                                    .onFailure {
+                                                        context.startActivity(
+                                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        )
+                                                    }
+                                            }
+                                        ) {
+                                            Text("System TTS Settings")
+                                        }
+                                    }
                                 }
                             }
-                        )
-                        SettingsHubCard(
-                            title = "Offline Cache",
-                            subtitle = "${downloadedArticles.size} full articles + canvases saved locally for offline reading"
-                        )
-                        SettingsHubCard(
-                            title = "Licenses & Attribution",
-                            subtitle = "Wikipedia CC BY-SA content attribution and open-source notices"
-                        )
+                        }
+
+                        item(key = "reading_settings") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 12.dp)
+                                    ) {
+                                        Text(
+                                            text = "Auto-Scroll Full Article",
+                                            color = WikiPalette.TextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 16.sp
+                                        )
+                                        Text(
+                                            text = "Follow active TTS sentences automatically in full-article view",
+                                            color = WikiPalette.TextDimmed,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                    Switch(
+                                        checked = autoScrollEnabled,
+                                        onCheckedChange = { autoScrollEnabled = it }
+                                    )
+                                }
+                            }
+                        }
+
+                        item(key = "affinity_settings") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Tag Affinity (Like +4.0 · Dislike -4.5 · Save +6.0)",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Weights decay by 0.95x per day so tastes stay fresh without freezing.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 12.sp
+                                    )
+                                    Text(
+                                        text = if (rankedTags.isEmpty()) {
+                                            "No tag weights recorded yet. Like, dislike, or save articles to shape your feed."
+                                        } else {
+                                            rankedTags.joinToString(" · ") { (tag, w) ->
+                                                val sign = if (w >= 0) "+" else ""
+                                                "$tag ($sign${String.format(Locale.US, "%.1f", w)})"
+                                            }
+                                        },
+                                        color = WikiPalette.TextPrimary,
+                                        fontSize = 13.sp
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            affinityEngine.clearAll()
+                                            affinityRefreshTick++
+                                        }
+                                    ) {
+                                        Text("Reset Tag Affinity")
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "offline_settings") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Offline Storage (${downloadedArticles.size} articles)",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Downloaded articles and canvas images are stored locally for offline reading.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 13.sp
+                                    )
+                                    if (downloadedArticles.isNotEmpty()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    cacheStore.clearAll()
+                                                    downloadedArticles.clear()
+                                                    currentArticle = currentArticle?.copy(isDownloaded = false)
+                                                }
+                                            }
+                                        ) {
+                                            Text("Clear Offline Cache")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "about_settings") {
+                            SettingsHubCard(
+                                title = "Attribution & Build",
+                                subtitle = "WikiCalmScroll v0.4 · Wikipedia content under CC BY-SA · Prefetch buffer: ${prefetchQueue.size}/3"
+                            )
+                        }
                     }
                 }
             }
