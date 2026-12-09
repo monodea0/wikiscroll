@@ -1,3 +1,4 @@
+
 package com.example.wikiscroll
 
 import android.graphics.Bitmap
@@ -24,7 +25,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -88,6 +88,8 @@ fun WikiCalmCanvasScreen() {
     val scope = rememberCoroutineScope()
     val repository = remember { WikiRepository() }
     val speechEngine = remember { AndroidTtsSpeechEngine(context) }
+    val cacheStore = remember { OfflineCacheStore(context) }
+    val affinityEngine = remember { TagAffinityEngine(context) }
 
     DisposableEffect(Unit) {
         onDispose { speechEngine.shutdown() }
@@ -100,6 +102,7 @@ fun WikiCalmCanvasScreen() {
     val prefetchQueue = remember { mutableStateListOf<WikiArticle>() }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isOfflineFallback by remember { mutableStateOf(false) }
 
     var readingFullArticle by remember { mutableStateOf(false) }
 
@@ -150,6 +153,7 @@ fun WikiCalmCanvasScreen() {
     }
 
     fun enrichInBackground(target: WikiArticle, updateCurrentIfMatch: Boolean = true) {
+        if (target.isFullArticleLoaded) return
         scope.launch {
             repository.fetchFullArticle(target).onSuccess { enriched ->
                 if (updateCurrentIfMatch && currentArticle?.sourceUrl == enriched.sourceUrl) {
@@ -166,13 +170,15 @@ fun WikiCalmCanvasScreen() {
     fun topUpPrefetchQueue() {
         scope.launch {
             var attempts = 0
-            while (prefetchQueue.size < 3 && attempts < 12) {
+            while (prefetchQueue.size < 3 && attempts < 8) {
                 attempts++
-                repository.fetchRandomSummaryArticle().onSuccess { nextItem ->
-                    val alreadyKnown = nextItem.sourceUrl == currentArticle?.sourceUrl ||
-                        nextItem.sourceUrl in seenUrls ||
-                        prefetchQueue.any { it.sourceUrl == nextItem.sourceUrl }
-                    if (!alreadyKnown) {
+                val excluded = buildSet {
+                    currentArticle?.sourceUrl?.let { add(it) }
+                    addAll(seenUrls)
+                    prefetchQueue.forEach { add(it.sourceUrl) }
+                }
+                repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded).onSuccess { nextItem ->
+                    if (prefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }) {
                         prefetchQueue.add(nextItem)
                         enrichInBackground(nextItem, updateCurrentIfMatch = false)
                     }
@@ -181,10 +187,11 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    fun activateArticle(next: WikiArticle, autoPlay: Boolean = true) {
+    fun activateArticle(next: WikiArticle, autoPlay: Boolean = true, offlineMode: Boolean = false) {
         speechEngine.pauseOrStop()
         markSeen(next.sourceUrl)
         currentArticle = next
+        isOfflineFallback = offlineMode
         readingFullArticle = false
         reaction = ReactionState.NONE
         autoScrollEnabled = true
@@ -198,10 +205,12 @@ fun WikiCalmCanvasScreen() {
             fullArticleListState.scrollToItem(0)
         }
 
-        if (!next.isFullArticleLoaded) {
+        if (!next.isFullArticleLoaded && !offlineMode) {
             enrichInBackground(next, updateCurrentIfMatch = true)
         }
-        topUpPrefetchQueue()
+        if (!offlineMode) {
+            topUpPrefetchQueue()
+        }
 
         if (autoPlay && isTtsReady) {
             speechEngine.speakFrom(next.summarySentences, 0)
@@ -221,16 +230,29 @@ fun WikiCalmCanvasScreen() {
 
             if (prefetchQueue.isNotEmpty()) {
                 val next = prefetchQueue.removeAt(0)
-                activateArticle(next, autoPlay = autoPlay)
+                activateArticle(next, autoPlay = autoPlay, offlineMode = false)
                 topUpPrefetchQueue()
             } else {
                 isLoading = true
                 errorMessage = null
-                repository.fetchRandomSummaryArticle()
-                    .onSuccess { fetched -> activateArticle(fetched, autoPlay = autoPlay) }
+                val excluded = buildSet {
+                    currentArticle?.sourceUrl?.let { add(it) }
+                    addAll(seenUrls)
+                }
+                repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded)
+                    .onSuccess { fetched ->
+                        activateArticle(fetched, autoPlay = autoPlay, offlineMode = false)
+                    }
                     .onFailure { err ->
-                        isLoading = false
-                        errorMessage = err.message ?: "Failed to load article."
+                        // Offline fallback: serve from cached offline articles if network is unavailable
+                        val cachedUnseen = downloadedArticles.firstOrNull { it.sourceUrl != currentArticle?.sourceUrl }
+                            ?: downloadedArticles.firstOrNull()
+                        if (cachedUnseen != null) {
+                            activateArticle(cachedUnseen, autoPlay = autoPlay, offlineMode = true)
+                        } else {
+                            isLoading = false
+                            errorMessage = err.message ?: "Offline and no cached articles available."
+                        }
                     }
             }
         }
@@ -258,11 +280,33 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    fun handleReactionClick(targetReaction: ReactionState, article: WikiArticle) {
+        val previous = reaction
+        val next = if (previous == targetReaction) ReactionState.NONE else targetReaction
+        reaction = next
+
+        val oldDelta = when (previous) {
+            ReactionState.LIKED -> 1.0
+            ReactionState.DISLIKED -> -1.2
+            ReactionState.NONE -> 0.0
+        }
+        val newDelta = when (next) {
+            ReactionState.LIKED -> 1.0
+            ReactionState.DISLIKED -> -1.2
+            ReactionState.NONE -> 0.0
+        }
+        val netDelta = newDelta - oldDelta
+        if (netDelta != 0.0) {
+            affinityEngine.applySignal(article.tags, netDelta)
+        }
+    }
+
     fun toggleDownloadArticle(target: WikiArticle) {
         scope.launch {
             val existingIdx = downloadedArticles.indexOfFirst { it.sourceUrl == target.sourceUrl }
             if (existingIdx >= 0) {
                 downloadedArticles.removeAt(existingIdx)
+                cacheStore.removeArticle(target.sourceUrl)
                 if (currentArticle?.sourceUrl == target.sourceUrl) {
                     currentArticle = currentArticle?.copy(isDownloaded = false)
                 }
@@ -273,6 +317,7 @@ fun WikiCalmCanvasScreen() {
                     repository.fetchFullArticle(target).getOrElse { target }
                 }.copy(isDownloaded = true)
 
+                cacheStore.saveArticle(fullReady)
                 downloadedArticles.add(0, fullReady)
                 if (currentArticle?.sourceUrl == fullReady.sourceUrl) {
                     currentArticle = fullReady
@@ -281,7 +326,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    // Grabs unseen articles (not currently viewed, not seen, and not already downloaded) and caches them
     fun batchDownloadUnseen(count: Int) {
         if (isBatchDownloading) return
         val targetCount = count.coerceIn(1, 15)
@@ -293,7 +337,6 @@ fun WikiCalmCanvasScreen() {
                 var attempts = 0
                 val maxAttempts = targetCount * 8
 
-                // First pull any unseen, undownloaded items already in the prefetch buffer
                 val bufferedCandidates = prefetchQueue.filter { item ->
                     item.sourceUrl != currentArticle?.sourceUrl &&
                         item.sourceUrl !in seenUrls &&
@@ -309,23 +352,25 @@ fun WikiCalmCanvasScreen() {
                     }.copy(isDownloaded = true)
 
                     if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                        cacheStore.saveArticle(full)
                         downloadedArticles.add(0, full)
                         added++
                         batchProgressText = "$added/$targetCount"
                     }
                 }
 
-                // Fetch fresh unseen articles for whatever remains
                 while (added < targetCount && attempts < maxAttempts) {
                     attempts++
-                    repository.fetchRandomSummaryArticle().onSuccess { fetched ->
-                        val isAlreadySeenOrCurrent = fetched.sourceUrl == currentArticle?.sourceUrl ||
-                            fetched.sourceUrl in seenUrls
-                        val isAlreadyDownloaded = downloadedArticles.any { it.sourceUrl == fetched.sourceUrl }
-
-                        if (!isAlreadySeenOrCurrent && !isAlreadyDownloaded) {
-                            val full = repository.fetchFullArticle(fetched).getOrElse { fetched }
-                                .copy(isDownloaded = true)
+                    val excluded = buildSet {
+                        currentArticle?.sourceUrl?.let { add(it) }
+                        addAll(seenUrls)
+                        downloadedArticles.forEach { add(it.sourceUrl) }
+                    }
+                    repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded).onSuccess { fetched ->
+                        val full = repository.fetchFullArticle(fetched).getOrElse { fetched }
+                            .copy(isDownloaded = true)
+                        if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                            cacheStore.saveArticle(full)
                             downloadedArticles.add(0, full)
                             added++
                             batchProgressText = "$added/$targetCount"
@@ -339,7 +384,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    // Advancing to next article when scrolling/flinging upward while already at the bottom
     val scrollToNextConnection = remember(atSummaryBottom) {
         object : NestedScrollConnection {
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
@@ -351,7 +395,13 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    // Load persisted offline cache from disk first, then start feed
     LaunchedEffect(Unit) {
+        val persisted = cacheStore.loadAllArticles()
+        if (persisted.isNotEmpty()) {
+            downloadedArticles.clear()
+            downloadedArticles.addAll(persisted)
+        }
         if (currentArticle == null) {
             advanceToNextArticle(autoPlay = isTtsReady)
         }
@@ -435,6 +485,16 @@ fun WikiCalmCanvasScreen() {
                         fontSize = 26.sp,
                         fontWeight = FontWeight.Bold
                     )
+
+                    if (currentTab == AppTab.FEED && isOfflineFallback) {
+                        Text(
+                            text = "OFFLINE",
+                            color = WikiPalette.Accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                    }
 
                     if (currentTab == AppTab.FEED && readingFullArticle) {
                         AssistChip(
@@ -589,7 +649,6 @@ fun WikiCalmCanvasScreen() {
                                         )
                                     }
 
-                                    // Icon-only Like, Dislike, Save, and Download row with zero extra padding underneath
                                     Row(
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -598,26 +657,14 @@ fun WikiCalmCanvasScreen() {
                                             icon = Icons.Rounded.ThumbUp,
                                             contentDescription = "Like",
                                             active = reaction == ReactionState.LIKED,
-                                            onClick = {
-                                                reaction = if (reaction == ReactionState.LIKED) {
-                                                    ReactionState.NONE
-                                                } else {
-                                                    ReactionState.LIKED
-                                                }
-                                            }
+                                            onClick = { handleReactionClick(ReactionState.LIKED, article) }
                                         )
 
                                         IconOnlyActionButton(
                                             icon = Icons.Rounded.ThumbDown,
                                             contentDescription = "Dislike",
                                             active = reaction == ReactionState.DISLIKED,
-                                            onClick = {
-                                                reaction = if (reaction == ReactionState.DISLIKED) {
-                                                    ReactionState.NONE
-                                                } else {
-                                                    ReactionState.DISLIKED
-                                                }
-                                            }
+                                            onClick = { handleReactionClick(ReactionState.DISLIKED, article) }
                                         )
 
                                         IconOnlyActionButton(
@@ -654,7 +701,6 @@ fun WikiCalmCanvasScreen() {
                                         )
                                     }
 
-                                    // Bottom advance trigger: tap or drag/scroll past bottom to load next article
                                     Surface(
                                         color = if (nextGateDragPx > 60f) WikiPalette.HighlightBg else WikiPalette.Surface,
                                         shape = RoundedCornerShape(18.dp),
@@ -816,7 +862,6 @@ fun WikiCalmCanvasScreen() {
                                 }
                             }
 
-                            // Expandable TTS Popover anchored in the top-right corner
                             AnimatedVisibility(
                                 visible = ttsExpanded,
                                 modifier = Modifier
@@ -931,7 +976,7 @@ fun WikiCalmCanvasScreen() {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "DOWNLOADS (${downloadedArticles.size})",
+                                        text = "OFFLINE DOWNLOADS (${downloadedArticles.size})",
                                         color = WikiPalette.Accent,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
@@ -970,7 +1015,7 @@ fun WikiCalmCanvasScreen() {
                         if (downloadedArticles.isEmpty()) {
                             item(key = "empty_downloads") {
                                 Text(
-                                    text = "No cached articles yet. Choose how many new articles you want and tap Cache New to grab unseen ones for later.",
+                                    text = "No offline articles saved yet. Tap Cache New to store unseen articles + full text on your device.",
                                     color = WikiPalette.TextDimmed,
                                     fontSize = 14.sp
                                 )
@@ -979,10 +1024,10 @@ fun WikiCalmCanvasScreen() {
                             itemsIndexed(downloadedArticles, key = { _, it -> "dl_${it.sourceUrl}" }) { _, item ->
                                 ShelfArticleCard(
                                     article = item,
-                                    badge = "CACHED FOR LATER",
+                                    badge = "AVAILABLE OFFLINE",
                                     onOpen = {
                                         currentTab = AppTab.FEED
-                                        activateArticle(item, autoPlay = true)
+                                        activateArticle(item, autoPlay = true, offlineMode = true)
                                     },
                                     onRemove = { toggleDownloadArticle(item) }
                                 )
@@ -1015,7 +1060,7 @@ fun WikiCalmCanvasScreen() {
                                     badge = null,
                                     onOpen = {
                                         currentTab = AppTab.FEED
-                                        activateArticle(item, autoPlay = true)
+                                        activateArticle(item, autoPlay = true, offlineMode = item.isDownloaded)
                                     },
                                     onRemove = {
                                         savedArticles.removeAll { it.sourceUrl == item.sourceUrl }
@@ -1027,6 +1072,7 @@ fun WikiCalmCanvasScreen() {
                 }
 
                 AppTab.SETTINGS -> {
+                    val topTags = remember(currentTab) { affinityEngine.topPositiveTags(6) }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1034,22 +1080,27 @@ fun WikiCalmCanvasScreen() {
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         SettingsHubCard(
-                            title = "Personalization",
-                            subtitle = "Topic preferences, swipe sensitivity, and reading rhythm (coming soon)"
+                            title = "Tag Affinity (0.95/day Decay)",
+                            subtitle = if (topTags.isEmpty()) {
+                                "Like or dislike articles to train your personal tag weights."
+                            } else {
+                                topTags.joinToString(" · ") { (tag, w) ->
+                                    "$tag (${String.format(Locale.US, "+%.2f", w)})"
+                                }
+                            }
+                        )
+                        SettingsHubCard(
+                            title = "Offline Cache",
+                            subtitle = "${downloadedArticles.size} full articles + canvases saved locally for offline reading"
                         )
                         SettingsHubCard(
                             title = "Licenses & Attribution",
                             subtitle = "Wikipedia CC BY-SA content attribution and open-source notices"
                         )
-                        SettingsHubCard(
-                            title = "App Info",
-                            subtitle = "WikiCalmScroll v0.3 · Prefetch buffer: ${prefetchQueue.size}/3 ready"
-                        )
                     }
                 }
             }
 
-            // Thicker, super-rounded icon-only floating island
             Surface(
                 color = WikiPalette.Surface,
                 shape = RoundedCornerShape(32.dp),
