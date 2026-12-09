@@ -21,12 +21,14 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.BreakIterator
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.random.Random
 
 data class TtsVoiceOption(
     val id: String,
-    val label: String
+    val label: String,
+    val isSystemDefault: Boolean = false
 )
 
 data class WikiSection(
@@ -52,6 +54,7 @@ data class WikiArticle(
 
 /**
  * Tracks tag preferences with exponential daily decay (0.95^days).
+ * Weights: Like = +4.0, Dislike = -4.5, Save = +6.0.
  */
 class TagAffinityEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(
@@ -60,6 +63,10 @@ class TagAffinityEngine(context: Context) {
     )
 
     companion object {
+        const val LIKE_WEIGHT = 4.0
+        const val DISLIKE_WEIGHT = -4.5
+        const val SAVE_WEIGHT = 6.0
+
         private const val DECAY_PER_DAY = 0.95
         private const val MILLIS_PER_DAY = 86_400_000.0
         private const val KEY_STATE = "tag_weights_json"
@@ -80,7 +87,7 @@ class TagAffinityEngine(context: Context) {
                 val updatedAt = item.getLong("t")
                 val elapsedDays = ((now - updatedAt).coerceAtLeast(0L)) / MILLIS_PER_DAY
                 val decayed = storedWeight * DECAY_PER_DAY.pow(elapsedDays)
-                if (kotlin.math.abs(decayed) > 0.01) {
+                if (abs(decayed) > 0.02) {
                     result[tag] = TagEntry(decayed, now)
                 }
             }
@@ -91,7 +98,7 @@ class TagAffinityEngine(context: Context) {
     private fun saveMap(map: Map<String, TagEntry>) {
         val root = JSONObject()
         for ((tag, entry) in map) {
-            if (kotlin.math.abs(entry.weight) > 0.01) {
+            if (abs(entry.weight) > 0.02) {
                 root.put(
                     tag,
                     JSONObject()
@@ -111,7 +118,7 @@ class TagAffinityEngine(context: Context) {
             val tag = rawTag.trim().lowercase(Locale.US)
             if (tag.isEmpty()) continue
             val current = map[tag]?.weight ?: 0.0
-            val updated = (current + delta).coerceIn(-15.0, 15.0)
+            val updated = (current + delta).coerceIn(-25.0, 25.0)
             map[tag] = TagEntry(updated, now)
         }
         saveMap(map)
@@ -126,13 +133,17 @@ class TagAffinityEngine(context: Context) {
         }
     }
 
-    fun topPositiveTags(limit: Int = 5): List<Pair<String, Double>> {
+    fun topRankedTags(limit: Int = 8): List<Pair<String, Double>> {
         return loadMap()
-            .filterValues { it.weight > 0.05 }
+            .filterValues { abs(it.weight) > 0.05 }
             .entries
-            .sortedByDescending { it.value.weight }
+            .sortedByDescending { abs(it.value.weight) }
             .take(limit)
             .map { it.key to it.value.weight }
+    }
+
+    fun clearAll() {
+        prefs.edit().remove(KEY_STATE).apply()
     }
 }
 
@@ -199,6 +210,12 @@ class OfflineCacheStore(context: Context) {
             val id = keyForUrl(sourceUrl)
             File(cacheDir, "$id.json").delete()
             File(cacheDir, "$id.jpg").delete()
+        }
+    }
+
+    suspend fun clearAll() = withContext(Dispatchers.IO) {
+        runCatching {
+            cacheDir.listFiles()?.forEach { it.delete() }
         }
     }
 
@@ -311,7 +328,7 @@ class WikiRepository {
     ): Result<WikiArticle> = withContext(Dispatchers.IO) {
         runCatching {
             val candidates = mutableListOf<WikiArticle>()
-            repeat(3) {
+            repeat(5) {
                 fetchRandomSummaryArticle().onSuccess { art ->
                     if (art.sourceUrl !in excludedUrls && candidates.none { it.sourceUrl == art.sourceUrl }) {
                         candidates.add(art)
@@ -320,9 +337,8 @@ class WikiRepository {
             }
             require(candidates.isNotEmpty()) { "Unable to fetch article candidates." }
 
-            // Rank by decayed tag affinity + slight exploration jitter so discovery stays fresh
             candidates.maxBy { candidate ->
-                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-0.35, 0.35)
+                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-1.25, 1.25)
             }
         }
     }
@@ -373,7 +389,6 @@ class WikiRepository {
     private fun fetchCategoryTags(title: String, description: String): List<String> {
         val tags = linkedSetOf<String>()
 
-        // Extract meaningful keywords from short description
         val stopWords = setOf("the", "and", "for", "with", "from", "that", "this", "was", "are", "born")
         description.lowercase(Locale.US)
             .split(Regex("[^a-z0-9]+"))
@@ -381,11 +396,10 @@ class WikiRepository {
             .take(4)
             .forEach { tags.add(it) }
 
-        // Fetch visible Wikipedia categories as topic tags
         runCatching {
             val encodedTitle = URLEncoder.encode(title, "UTF-8")
             val catUrl =
-                "https://en.wikipedia.org/w/api.php?action=query&prop=categories&clshow=!hidden&cllimit=8&format=json&titles=$encodedTitle"
+                "https://en.wikipedia.org/w/api.php?action=query&prop=categories&clshow=!hidden&cllimit=10&format=json&titles=$encodedTitle"
             val catJson = httpGet(catUrl)
             val pages = JSONObject(catJson).getJSONObject("query").getJSONObject("pages")
             val key = pages.keys().next()
@@ -407,7 +421,7 @@ class WikiRepository {
             }
         }
 
-        return tags.take(8).toList()
+        return tags.take(10).toList()
     }
 
     suspend fun fetchFullArticle(article: WikiArticle): Result<WikiArticle> = withContext(Dispatchers.IO) {
@@ -532,6 +546,10 @@ interface SpeechEngine {
 }
 
 class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
+    companion object {
+        const val SYSTEM_DEFAULT_VOICE_ID = "__SYSTEM_DEFAULT__"
+    }
+
     private val _activeSentenceIndex = MutableStateFlow(-1)
     override val activeSentenceIndex: StateFlow<Int> = _activeSentenceIndex.asStateFlow()
 
@@ -544,10 +562,11 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     private val _availableVoices = MutableStateFlow<List<TtsVoiceOption>>(emptyList())
     override val availableVoices: StateFlow<List<TtsVoiceOption>> = _availableVoices.asStateFlow()
 
-    private val _selectedVoiceId = MutableStateFlow<String?>(null)
+    private val _selectedVoiceId = MutableStateFlow<String?>(SYSTEM_DEFAULT_VOICE_ID)
     override val selectedVoiceId: StateFlow<String?> = _selectedVoiceId.asStateFlow()
 
     private var voicesById: Map<String, Voice> = emptyMap()
+    private var defaultVoice: Voice? = null
     private var currentSentences: List<String> = emptyList()
     private var speechRate: Float = 1.15f
     private var tts: TextToSpeech? = null
@@ -557,6 +576,7 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale.US
                 tts?.setSpeechRate(speechRate)
+                defaultVoice = tts?.defaultVoice ?: tts?.voice
                 loadVoices()
                 attachListener()
                 _isReady.value = true
@@ -568,30 +588,38 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
         val engine = tts ?: return
         val voiceSet = engine.voices.orEmpty()
         val mapped = voiceSet
-            .filter { !it.isNetworkConnectionRequired }
             .sortedWith(
                 compareBy<Voice> { if (it.locale.language == "en") 0 else 1 }
+                    .thenBy { if (it.isNetworkConnectionRequired) 1 else 0 }
                     .thenBy { it.locale.displayName }
                     .thenBy { it.name }
             )
             .take(24)
 
         voicesById = mapped.associateBy { it.name }
-        _availableVoices.value = mapped.mapIndexed { idx, voice ->
-            val shortName = voice.name.substringAfterLast("#").substringAfterLast("-")
-            TtsVoiceOption(
-                id = voice.name,
-                label = "${voice.locale.language.uppercase()} · $shortName (${idx + 1})"
+
+        val options = buildList {
+            add(
+                TtsVoiceOption(
+                    id = SYSTEM_DEFAULT_VOICE_ID,
+                    label = "System Default Voice",
+                    isSystemDefault = true
+                )
             )
+            mapped.forEachIndexed { idx, voice ->
+                val shortName = voice.name.substringAfterLast("#").substringAfterLast("-")
+                val modeTag = if (voice.isNetworkConnectionRequired) "HQ" else "Local"
+                add(
+                    TtsVoiceOption(
+                        id = voice.name,
+                        label = "${voice.locale.language.uppercase()} · $shortName · $modeTag (${idx + 1})"
+                    )
+                )
+            }
         }
 
-        val current = engine.voice
-        if (current != null) {
-            _selectedVoiceId.value = current.name
-        } else if (mapped.isNotEmpty()) {
-            engine.voice = mapped.first()
-            _selectedVoiceId.value = mapped.first().name
-        }
+        _availableVoices.value = options
+        _selectedVoiceId.value = SYSTEM_DEFAULT_VOICE_ID
     }
 
     private fun attachListener() {
@@ -642,8 +670,15 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     }
 
     override fun setVoice(voiceId: String) {
+        val engine = tts ?: return
+        if (voiceId == SYSTEM_DEFAULT_VOICE_ID) {
+            defaultVoice?.let { engine.voice = it }
+            engine.language = Locale.getDefault()
+            _selectedVoiceId.value = SYSTEM_DEFAULT_VOICE_ID
+            return
+        }
         val voice = voicesById[voiceId] ?: return
-        tts?.voice = voice
+        engine.voice = voice
         _selectedVoiceId.value = voiceId
     }
 
@@ -653,4 +688,3 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
         tts = null
     }
 }
-
