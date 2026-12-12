@@ -445,8 +445,32 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    fun backToSummary() {
+        val active = currentArticle ?: return
+        speechEngine.pauseOrStop()
+        readingFullArticle = false
+        autoScrollEnabled = true
+        horizontalDragPx = 0f
+        nextGateDragPx = 0f
+        scope.launch {
+            summaryScrollState.scrollTo(0)
+            if (isTtsReady && active.summarySentences.isNotEmpty()) {
+                speechEngine.speakFrom(active.summarySentences, 0)
+            }
+        }
+    }
+
+    fun toggleFullArticleView() {
+        if (readingFullArticle) {
+            backToSummary()
+        } else {
+            openFullArticle()
+        }
+    }
+
     fun openFullArticle() {
         val active = currentArticle ?: return
+        speechEngine.pauseOrStop()
         readingFullArticle = true
         autoScrollEnabled = true
         horizontalDragPx = 0f
@@ -708,13 +732,13 @@ fun WikiCalmCanvasScreen() {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .pointerInput(article.sourceUrl) {
+                                        .pointerInput(article.sourceUrl, readingFullArticle) {
                                             detectHorizontalDragGestures(
                                                 onDragStart = { horizontalDragPx = 0f },
                                                 onDragCancel = { horizontalDragPx = 0f },
                                                 onDragEnd = {
                                                     if (abs(horizontalDragPx) >= sideSwipeThresholdPx) {
-                                                        openFullArticle()
+                                                        toggleFullArticleView()
                                                     }
                                                     horizontalDragPx = 0f
                                                 },
@@ -732,6 +756,7 @@ fun WikiCalmCanvasScreen() {
                                         bitmap = article.canvasBitmap,
                                         title = article.title,
                                         feedMode = feedMode,
+                                        isFullArticle = false,
                                         onToggleMode = {
                                             feedMode = if (feedMode == FeedMode.FUN_FACTS) {
                                                 FeedMode.TRUE_RANDOM
@@ -922,7 +947,23 @@ fun WikiCalmCanvasScreen() {
                                     state = fullArticleListState,
                                     contentPadding = PaddingValues(bottom = 160.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    modifier = Modifier.fillMaxSize()
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(article.sourceUrl, readingFullArticle) {
+                                            detectHorizontalDragGestures(
+                                                onDragStart = { horizontalDragPx = 0f },
+                                                onDragCancel = { horizontalDragPx = 0f },
+                                                onDragEnd = {
+                                                    if (abs(horizontalDragPx) >= sideSwipeThresholdPx) {
+                                                        toggleFullArticleView()
+                                                    }
+                                                    horizontalDragPx = 0f
+                                                },
+                                                onHorizontalDrag = { _, dragAmount ->
+                                                    horizontalDragPx += dragAmount
+                                                }
+                                            )
+                                        }
                                 ) {
                                     item(key = "full_header") {
                                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -930,10 +971,8 @@ fun WikiCalmCanvasScreen() {
                                                 bitmap = article.canvasBitmap,
                                                 title = article.title,
                                                 feedMode = feedMode,
-                                                onToggleMode = {
-                                                    readingFullArticle = false
-                                                    horizontalDragPx = 0f
-                                                },
+                                                isFullArticle = true,
+                                                onToggleMode = { backToSummary() },
                                                 isSpeaking = isSpeaking,
                                                 ttsExpanded = ttsExpanded,
                                                 onToggleTtsExpand = { ttsExpanded = !ttsExpanded },
@@ -1497,6 +1536,7 @@ private fun StatusBarEdgeCanvas(
     bitmap: Bitmap?,
     title: String,
     feedMode: FeedMode,
+    isFullArticle: Boolean,
     onToggleMode: () -> Unit,
     isSpeaking: Boolean,
     ttsExpanded: Boolean,
@@ -1589,17 +1629,19 @@ private fun StatusBarEdgeCanvas(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
-                    imageVector = if (feedMode == FeedMode.FUN_FACTS) {
+                    imageVector = if (isFullArticle) {
+                        Icons.Rounded.ArrowBack
+                    } else if (feedMode == FeedMode.FUN_FACTS) {
                         Icons.Rounded.AutoAwesome
                     } else {
                         Icons.Rounded.Shuffle
                     },
-                    contentDescription = "Switch Feed Mode",
+                    contentDescription = if (isFullArticle) "Back to Summary" else "Switch Feed Mode",
                     tint = WikiPalette.Accent,
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
-                    text = feedMode.label,
+                    text = if (isFullArticle) "Summary" else feedMode.label,
                     color = WikiPalette.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
