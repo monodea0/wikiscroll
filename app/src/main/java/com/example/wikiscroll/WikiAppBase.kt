@@ -87,6 +87,7 @@ fun WikiCalmCanvasScreen() {
     val scope = rememberCoroutineScope()
     val repository = remember { WikiRepository() }
     val speechEngine = remember { AndroidTtsSpeechEngine(context) }
+    val feedEngine = remember { CuriosityFeedEngine(context) }
 
     DisposableEffect(Unit) {
         onDispose { speechEngine.shutdown() }
@@ -97,6 +98,8 @@ fun WikiCalmCanvasScreen() {
 
     var currentArticle by remember { mutableStateOf<WikiArticle?>(null) }
     val seenUrls = remember { mutableStateListOf<String>() }
+    val recentBadges = remember { mutableStateListOf<String>() }
+    val recentConcepts = remember { mutableStateListOf<String>() }
     val prefetchQueue = remember { mutableStateListOf<WikiArticle>() }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -109,6 +112,7 @@ fun WikiCalmCanvasScreen() {
     var reaction by remember { mutableStateOf(ReactionState.NONE) }
     val savedArticles = remember { mutableStateListOf<WikiArticle>() }
     val downloadedArticles = remember { mutableStateListOf<WikiArticle>() }
+    var engineTick by remember { mutableIntStateOf(0) }
 
     val activeSentenceIndex by speechEngine.activeSentenceIndex.collectAsState()
     val isSpeaking by speechEngine.isSpeaking.collectAsState()
@@ -131,6 +135,53 @@ fun WikiCalmCanvasScreen() {
             summaryScrollState.maxValue == 0 ||
                 summaryScrollState.value >= summaryScrollState.maxValue - 12
         }
+    }
+
+    fun recordHistory(article: WikiArticle) {
+        if (article.sourceUrl !in seenUrls) {
+            seenUrls.add(article.sourceUrl)
+        }
+        recentBadges.add(article.sourceBadge)
+        if (recentBadges.size > 8) recentBadges.removeAt(0)
+
+        article.concepts.forEach { c ->
+            recentConcepts.add(c)
+            if (recentConcepts.size > 12) recentConcepts.removeAt(0)
+        }
+    }
+
+    fun handleReaction(target: ReactionState, article: WikiArticle) {
+        val previous = reaction
+        val next = if (previous == target) ReactionState.NONE else target
+        reaction = next
+
+        val oldDelta = when (previous) {
+            ReactionState.LIKED -> CuriosityFeedEngine.LIKE_WEIGHT
+            ReactionState.DISLIKED -> CuriosityFeedEngine.DISLIKE_WEIGHT
+            ReactionState.NONE -> 0.0
+        }
+        val newDelta = when (next) {
+            ReactionState.LIKED -> CuriosityFeedEngine.LIKE_WEIGHT
+            ReactionState.DISLIKED -> CuriosityFeedEngine.DISLIKE_WEIGHT
+            ReactionState.NONE -> 0.0
+        }
+        val net = newDelta - oldDelta
+        if (net != 0.0) {
+            feedEngine.applySignal(article.concepts, net)
+            engineTick++
+        }
+    }
+
+    fun handleToggleSave(article: WikiArticle) {
+        val exists = savedArticles.any { it.sourceUrl == article.sourceUrl }
+        if (exists) {
+            savedArticles.removeAll { it.sourceUrl == article.sourceUrl }
+            feedEngine.applySignal(article.concepts, -CuriosityFeedEngine.SAVE_WEIGHT)
+        } else {
+            savedArticles.add(0, article)
+            feedEngine.applySignal(article.concepts, CuriosityFeedEngine.SAVE_WEIGHT)
+        }
+        engineTick++
     }
 
     fun enrichInBackground(target: WikiArticle, updateCurrentIfMatch: Boolean = true) {
@@ -158,7 +209,13 @@ fun WikiCalmCanvasScreen() {
                     addAll(seenUrls)
                     prefetchQueue.forEach { add(it.sourceUrl) }
                 }
-                repository.fetchNextArticleForMode(feedMode, excluded).onSuccess { nextItem ->
+                repository.fetchNextArticleForMode(
+                    mode = feedMode,
+                    feedEngine = feedEngine,
+                    excludedUrls = excluded,
+                    recentBadges = recentBadges.toList(),
+                    recentConcepts = recentConcepts.toList()
+                ).onSuccess { nextItem ->
                     if (prefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }) {
                         prefetchQueue.add(nextItem)
                         enrichInBackground(nextItem, updateCurrentIfMatch = false)
@@ -170,9 +227,7 @@ fun WikiCalmCanvasScreen() {
 
     fun activateArticle(next: WikiArticle, autoPlay: Boolean = true) {
         speechEngine.pauseOrStop()
-        if (next.sourceUrl !in seenUrls) {
-            seenUrls.add(next.sourceUrl)
-        }
+        recordHistory(next)
         currentArticle = next
         readingFullArticle = false
         reaction = ReactionState.NONE
@@ -219,7 +274,13 @@ fun WikiCalmCanvasScreen() {
                     currentArticle?.sourceUrl?.let { add(it) }
                     addAll(seenUrls)
                 }
-                repository.fetchNextArticleForMode(feedMode, excluded)
+                repository.fetchNextArticleForMode(
+                    mode = feedMode,
+                    feedEngine = feedEngine,
+                    excludedUrls = excluded,
+                    recentBadges = recentBadges.toList(),
+                    recentConcepts = recentConcepts.toList()
+                )
                     .onSuccess { fetched -> activateArticle(fetched, autoPlay = autoPlay) }
                     .onFailure { err ->
                         isLoading = false
@@ -402,7 +463,6 @@ fun WikiCalmCanvasScreen() {
                                         .padding(bottom = 148.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    // True status-bar-crossing edge-to-edge canvas
                                     StatusBarEdgeCanvas(
                                         bitmap = article.canvasBitmap,
                                         title = article.title,
@@ -466,39 +526,21 @@ fun WikiCalmCanvasScreen() {
                                                 icon = Icons.Rounded.ThumbUp,
                                                 contentDescription = "Like",
                                                 active = reaction == ReactionState.LIKED,
-                                                onClick = {
-                                                    reaction = if (reaction == ReactionState.LIKED) {
-                                                        ReactionState.NONE
-                                                    } else {
-                                                        ReactionState.LIKED
-                                                    }
-                                                }
+                                                onClick = { handleReaction(ReactionState.LIKED, article) }
                                             )
 
                                             IconOnlyActionButton(
                                                 icon = Icons.Rounded.ThumbDown,
                                                 contentDescription = "Dislike",
                                                 active = reaction == ReactionState.DISLIKED,
-                                                onClick = {
-                                                    reaction = if (reaction == ReactionState.DISLIKED) {
-                                                        ReactionState.NONE
-                                                    } else {
-                                                        ReactionState.DISLIKED
-                                                    }
-                                                }
+                                                onClick = { handleReaction(ReactionState.DISLIKED, article) }
                                             )
 
                                             IconOnlyActionButton(
                                                 icon = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                                                 contentDescription = "Save",
                                                 active = isSaved,
-                                                onClick = {
-                                                    if (isSaved) {
-                                                        savedArticles.removeAll { it.sourceUrl == article.sourceUrl }
-                                                    } else {
-                                                        savedArticles.add(0, article)
-                                                    }
-                                                }
+                                                onClick = { handleToggleSave(article) }
                                             )
 
                                             IconOnlyActionButton(
@@ -780,9 +822,7 @@ fun WikiCalmCanvasScreen() {
                                         currentTab = AppTab.FEED
                                         activateArticle(item, autoPlay = true)
                                     },
-                                    onRemove = {
-                                        savedArticles.removeAll { it.sourceUrl == item.sourceUrl }
-                                    }
+                                    onRemove = { handleToggleSave(item) }
                                 )
                             }
                         }
@@ -790,22 +830,61 @@ fun WikiCalmCanvasScreen() {
                 }
 
                 AppTab.SETTINGS -> {
+                    val topConcepts = remember(currentTab, engineTick) {
+                        feedEngine.topRankedConcepts(7)
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(horizontal = 24.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            text = "Step 1: True edge-to-edge status bar canvas & reliable image fallback active.",
-                            color = WikiPalette.TextDimmed,
-                            fontSize = 14.sp
-                        )
+                        Surface(
+                            color = WikiPalette.Surface,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Curiosity Feed Engine",
+                                    color = WikiPalette.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp
+                                )
+                                Text(
+                                    text = "Combines broad concept affinity (0.95x daily decay), source/concept diversity, and exploration jitter so the feed stays fresh without locking onto hyper-specific tags.",
+                                    color = WikiPalette.TextDimmed,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = if (topConcepts.isEmpty()) {
+                                        "No concept signals yet. Like, dislike, or save articles to shape your feed."
+                                    } else {
+                                        topConcepts.joinToString(" · ") { (concept, w) ->
+                                            val sign = if (w >= 0) "+" else ""
+                                            "$concept ($sign${String.format(Locale.US, "%.1f", w)})"
+                                        }
+                                    },
+                                    color = WikiPalette.TextPrimary,
+                                    fontSize = 13.sp
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        feedEngine.clearAll()
+                                        engineTick++
+                                    }
+                                ) {
+                                    Text("Reset Concept Engine")
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // Bottom floating island
             Surface(
                 color = WikiPalette.Surface,
                 shape = RoundedCornerShape(32.dp),
@@ -863,7 +942,6 @@ private fun StatusBarEdgeCanvas(
     onToggleTtsExpand: () -> Unit,
     onTogglePlayPause: () -> Unit
 ) {
-    // Full-bleed into the status bar; height includes top inset room so artwork crosses cleanly behind status icons
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -904,7 +982,6 @@ private fun StatusBarEdgeCanvas(
             }
         }
 
-        // Subtle top & bottom gradient scrims so status bar icons and bottom transition blend naturally
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -935,7 +1012,6 @@ private fun StatusBarEdgeCanvas(
                 )
         )
 
-        // Mode chip sitting right over the top of the canvas below status bar
         Surface(
             color = WikiPalette.Background.copy(alpha = 0.82f),
             shape = CircleShape,
@@ -970,7 +1046,6 @@ private fun StatusBarEdgeCanvas(
             }
         }
 
-        // TTS controls floating over top-right of the canvas
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
