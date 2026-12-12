@@ -117,7 +117,7 @@ class WikiRepository {
         }
     }
 
-    private fun fetchFunFactArticle(excludedUrls: Set<String>): Result<WikiArticle> {
+    private suspend fun fetchFunFactArticle(excludedUrls: Set<String>): Result<WikiArticle> {
         val providers = listOf(
             { fetchFeaturedFeedFunFact("DYK") },
             { fetchFeaturedFeedFunFact("ON_THIS_DAY") },
