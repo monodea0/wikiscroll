@@ -19,6 +19,8 @@ import java.text.BreakIterator
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.random.Random
 
 enum class FeedMode(val label: String) {
@@ -42,7 +44,7 @@ data class WikiArticle(
     val description: String,
     val sourceBadge: String = "WIKIPEDIA",
     val summarySentences: List<String>,
-    val tags: List<String> = emptyList(),
+    val concepts: List<String> = emptyList(),
     val canvasUrl: String?,
     val canvasBitmap: Bitmap? = null,
     val fullSections: List<WikiSection> = emptyList(),
@@ -52,6 +54,183 @@ data class WikiArticle(
 ) {
     val allBodySentences: List<String>
         get() = fullSections.flatMap { it.sentences }
+}
+
+/**
+ * Hybrid Curiosity Ranker for WikiScroll:
+ * 1) Broad concept affinity with 0.95^days decay (Like +4.0, Dislike -4.5, Save +6.0)
+ * 2) Source & concept diversity bonus to avoid repetitive back-to-back items
+ * 3) Serendipity / novelty boost + controlled exploration jitter
+ */
+class CuriosityFeedEngine(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "wikiscroll_curiosity_engine",
+        Context.MODE_PRIVATE
+    )
+
+    companion object {
+        const val LIKE_WEIGHT = 4.0
+        const val DISLIKE_WEIGHT = -4.5
+        const val SAVE_WEIGHT = 6.0
+
+        private const val DECAY_PER_DAY = 0.95
+        private const val MILLIS_PER_DAY = 86_400_000.0
+        private const val KEY_STATE = "concept_weights_json"
+
+        private val conceptRules: List<Pair<String, List<String>>> = listOf(
+            "science & nature" to listOf(
+                "science", "biology", "chemistry", "physics", "animal", "bird", "shark",
+                "plant", "species", "ecology", "wildlife", "nature", "evolution", "medicine",
+                "health", "ice", "climate", "ocean", "marine", "organism"
+            ),
+            "space & cosmos" to listOf(
+                "space", "astronomy", "nasa", "planet", "star", "galaxy", "moon", "orbit",
+                "telescope", "cosmos", "asteroid", "solar", "nebula"
+            ),
+            "history & society" to listOf(
+                "history", "historical", "century", "ancient", "war", "empire", "king",
+                "queen", "treaty", "civilization", "archaeology", "on this day", "society",
+                "politics", "law", "economy"
+            ),
+            "culture & arts" to listOf(
+                "art", "music", "literature", "book", "novel", "film", "cinema", "theatre",
+                "theater", "architecture", "mythology", "culture", "language", "painting",
+                "sculpture", "museum"
+            ),
+            "places & exploration" to listOf(
+                "geography", "city", "island", "river", "mountain", "region", "country",
+                "expedition", "atlas obscura", "smithsonian", "travel", "landmark", "heritage"
+            ),
+            "tech & invention" to listOf(
+                "technology", "engineering", "invention", "computing", "computer", "radio",
+                "aircraft", "ship", "railway", "mathematics", "math", "algorithm", "energy"
+            ),
+            "curiosities & oddities" to listOf(
+                "unusual", "oddities", "fun fact", "did you know", "curiosity", "record",
+                "hoax", "legend", "mystery", "trivia"
+            )
+        )
+
+        fun extractBroadConcepts(rawHints: List<String>, title: String, description: String): List<String> {
+            val haystack = buildString {
+                append(title.lowercase(Locale.US))
+                append(" ")
+                append(description.lowercase(Locale.US))
+                append(" ")
+                rawHints.forEach { hint ->
+                    val clean = hint.lowercase(Locale.US)
+                    if (!clean.matches(Regex("\\d{3,4}")) &&
+                        !clean.contains("established in ") &&
+                        !clean.contains("based in ") &&
+                        !clean.contains("births") &&
+                        !clean.contains("deaths")
+                    ) {
+                        append(clean)
+                        append(" ")
+                    }
+                }
+            }
+
+            val matched = conceptRules.filter { (_, keywords) ->
+                keywords.any { kw -> haystack.contains(kw) }
+            }.map { it.first }
+
+            return if (matched.isNotEmpty()) {
+                matched.take(3)
+            } else {
+                listOf("curiosities & oddities")
+            }
+        }
+    }
+
+    private data class ConceptEntry(val weight: Double, val updatedAt: Long)
+
+    private fun loadMap(now: Long = System.currentTimeMillis()): MutableMap<String, ConceptEntry> {
+        val raw = prefs.getString(KEY_STATE, null) ?: return mutableMapOf()
+        val result = mutableMapOf<String, ConceptEntry>()
+        runCatching {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val concept = keys.next()
+                val item = obj.getJSONObject(concept)
+                val storedWeight = item.getDouble("w")
+                val updatedAt = item.getLong("t")
+                val elapsedDays = ((now - updatedAt).coerceAtLeast(0L)) / MILLIS_PER_DAY
+                val decayed = storedWeight * DECAY_PER_DAY.pow(elapsedDays)
+                if (abs(decayed) > 0.03) {
+                    result[concept] = ConceptEntry(decayed, now)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun saveMap(map: Map<String, ConceptEntry>) {
+        val root = JSONObject()
+        for ((concept, entry) in map) {
+            if (abs(entry.weight) > 0.03) {
+                root.put(
+                    concept,
+                    JSONObject()
+                        .put("w", entry.weight)
+                        .put("t", entry.updatedAt)
+                )
+            }
+        }
+        prefs.edit().putString(KEY_STATE, root.toString()).apply()
+    }
+
+    fun applySignal(concepts: List<String>, delta: Double) {
+        if (concepts.isEmpty() || delta == 0.0) return
+        val now = System.currentTimeMillis()
+        val map = loadMap(now)
+        for (raw in concepts) {
+            val concept = raw.trim().lowercase(Locale.US)
+            if (concept.isEmpty()) continue
+            val current = map[concept]?.weight ?: 0.0
+            val updated = (current + delta).coerceIn(-25.0, 25.0)
+            map[concept] = ConceptEntry(updated, now)
+        }
+        saveMap(map)
+    }
+
+    fun rankCandidates(
+        candidates: List<WikiArticle>,
+        recentBadges: List<String>,
+        recentConcepts: List<String>
+    ): WikiArticle {
+        val weights = loadMap()
+
+        return candidates.maxBy { candidate ->
+            // 1) Broad concept preference
+            val affinityScore = candidate.concepts.sumOf { c -> weights[c]?.weight ?: 0.0 }
+
+            // 2) Diversity bonus when source badge or concept wasn't just seen
+            val badgeDiversity = if (candidate.sourceBadge !in recentBadges.takeLast(2)) 1.15 else -0.65
+            val conceptOverlap = candidate.concepts.count { it in recentConcepts.takeLast(4) }
+            val conceptDiversity = (1.0 - (conceptOverlap * 0.45)).coerceAtLeast(-1.0)
+
+            // 3) Serendipity boost for fresh/visual items + balanced exploration jitter
+            val mediaBonus = if (candidate.canvasBitmap != null) 0.45 else 0.0
+            val jitter = Random.nextDouble(-1.8, 1.8)
+
+            affinityScore + badgeDiversity + conceptDiversity + mediaBonus + jitter
+        }
+    }
+
+    fun topRankedConcepts(limit: Int = 7): List<Pair<String, Double>> {
+        return loadMap()
+            .filterValues { abs(it.weight) > 0.05 }
+            .entries
+            .sortedByDescending { abs(it.value.weight) }
+            .take(limit)
+            .map { it.key to it.value.weight }
+    }
+
+    fun clearAll() {
+        prefs.edit().remove(KEY_STATE).apply()
+    }
 }
 
 object SentenceSplitter {
@@ -105,19 +284,27 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
-    private val appUserAgent = "WikiScroll/0.7 (Android; https://github.com/wikiscroll)"
+    private val appUserAgent = "WikiScroll/0.8 (Android; https://github.com/wikiscroll)"
 
     suspend fun fetchNextArticleForMode(
         mode: FeedMode,
-        excludedUrls: Set<String>
+        feedEngine: CuriosityFeedEngine,
+        excludedUrls: Set<String>,
+        recentBadges: List<String> = emptyList(),
+        recentConcepts: List<String> = emptyList()
     ): Result<WikiArticle> = withContext(Dispatchers.IO) {
         when (mode) {
-            FeedMode.TRUE_RANDOM -> fetchRandomSummaryArticle()
-            FeedMode.FUN_FACTS -> fetchFunFactArticle(excludedUrls)
+            FeedMode.TRUE_RANDOM -> fetchRankedRandomSummaryArticle(feedEngine, excludedUrls, recentBadges, recentConcepts)
+            FeedMode.FUN_FACTS -> fetchRankedFunFactArticle(feedEngine, excludedUrls, recentBadges, recentConcepts)
         }
     }
 
-    private suspend fun fetchFunFactArticle(excludedUrls: Set<String>): Result<WikiArticle> {
+    private suspend fun fetchRankedFunFactArticle(
+        feedEngine: CuriosityFeedEngine,
+        excludedUrls: Set<String>,
+        recentBadges: List<String>,
+        recentConcepts: List<String>
+    ): Result<WikiArticle> {
         val providers = listOf(
             { fetchFeaturedFeedFunFact("DYK") },
             { fetchFeaturedFeedFunFact("ON_THIS_DAY") },
@@ -128,13 +315,37 @@ class WikiRepository {
             { fetchRssFunFact("https://www.smithsonianmag.com/rss/smart-news/", "SMITHSONIAN") }
         ).shuffled()
 
-        for (provider in providers) {
-            val res = provider().getOrNull()
-            if (res != null && res.sourceUrl !in excludedUrls) {
-                return Result.success(res)
+        val pool = mutableListOf<WikiArticle>()
+        for (provider in providers.take(4)) {
+            val item = provider().getOrNull()
+            if (item != null && item.sourceUrl !in excludedUrls && pool.none { it.sourceUrl == item.sourceUrl }) {
+                pool.add(item)
             }
         }
-        return fetchRandomSummaryArticle()
+
+        if (pool.isEmpty()) {
+            return fetchRandomSummaryArticle()
+        }
+        return Result.success(feedEngine.rankCandidates(pool, recentBadges, recentConcepts))
+    }
+
+    private suspend fun fetchRankedRandomSummaryArticle(
+        feedEngine: CuriosityFeedEngine,
+        excludedUrls: Set<String>,
+        recentBadges: List<String>,
+        recentConcepts: List<String>
+    ): Result<WikiArticle> {
+        val pool = mutableListOf<WikiArticle>()
+        repeat(3) {
+            val item = fetchRandomSummaryArticle().getOrNull()
+            if (item != null && item.sourceUrl !in excludedUrls && pool.none { it.sourceUrl == item.sourceUrl }) {
+                pool.add(item)
+            }
+        }
+        if (pool.isEmpty()) {
+            return fetchRandomSummaryArticle()
+        }
+        return Result.success(feedEngine.rankCandidates(pool, recentBadges, recentConcepts))
     }
 
     private fun fetchFeaturedFeedFunFact(kind: String): Result<WikiArticle> {
@@ -157,7 +368,8 @@ class WikiRepository {
                         description = "Wikipedia · Did You Know",
                         badge = "WIKIPEDIA DYK",
                         leadFact = factText,
-                        pageObj = firstPage
+                        pageObj = firstPage,
+                        extraHints = listOf("did you know", "curiosity", "fun fact")
                     )
                 }
 
@@ -173,7 +385,8 @@ class WikiRepository {
                         description = if (year > 0) "On This Day · $year" else "On This Day",
                         badge = "ON THIS DAY",
                         leadFact = if (year > 0) "In $year: $factText" else factText,
-                        pageObj = firstPage
+                        pageObj = firstPage,
+                        extraHints = listOf("history", "on this day", "fun fact")
                     )
                 }
 
@@ -192,11 +405,17 @@ class WikiRepository {
 
                     val sentences = SentenceSplitter.split(caption).ifEmpty { listOf(caption) }
                     val bitmap = resolveBitmapWithFallback(imgUrl, title)
+                    val concepts = CuriosityFeedEngine.extractBroadConcepts(
+                        listOf("photography", "visual", "nature"),
+                        title,
+                        caption
+                    )
                     WikiArticle(
                         title = title,
                         description = "Wikimedia Commons · Picture of the Day",
                         sourceBadge = "WIKIMEDIA POTD",
                         summarySentences = sentences,
+                        concepts = concepts,
                         canvasUrl = imgUrl,
                         canvasBitmap = bitmap,
                         fullSections = listOf(WikiSection("Overview", sentences)),
@@ -218,7 +437,11 @@ class WikiRepository {
 
             val picked = members.getJSONObject(Random.nextInt(members.length()))
             val title = picked.getString("title")
-            fetchWikiArticleByTitle(title, "UNUSUAL WIKIPEDIA").getOrThrow()
+            fetchWikiArticleByTitle(
+                title = title,
+                badge = "UNUSUAL WIKIPEDIA",
+                extraHints = listOf("unusual", "oddities", "fun fact")
+            ).getOrThrow()
         }
     }
 
@@ -237,11 +460,17 @@ class WikiRepository {
             require(sentences.isNotEmpty()) { "Empty APOD explanation" }
 
             val bitmap = resolveBitmapWithFallback(imgUrl, title)
+            val concepts = CuriosityFeedEngine.extractBroadConcepts(
+                listOf("space", "astronomy", "nasa", "science"),
+                title,
+                explanation
+            )
             WikiArticle(
                 title = title,
                 description = "NASA · Astronomy Picture of the Day",
                 sourceBadge = "NASA APOD",
                 summarySentences = sentences,
+                concepts = concepts,
                 canvasUrl = imgUrl,
                 canvasBitmap = bitmap,
                 fullSections = listOf(WikiSection("Astronomy Notes", sentences)),
@@ -285,12 +514,18 @@ class WikiRepository {
                     .find(rawDesc)?.groupValues?.get(1)
 
             val bitmap = resolveBitmapWithFallback(mediaUrl, cleanTitle)
+            val concepts = CuriosityFeedEngine.extractBroadConcepts(
+                listOf(badge.lowercase(Locale.US), "curiosity", "fun fact"),
+                cleanTitle,
+                cleanText.joinToString(" ")
+            )
 
             WikiArticle(
                 title = cleanTitle,
                 description = badge.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) },
                 sourceBadge = badge,
                 summarySentences = cleanText,
+                concepts = concepts,
                 canvasUrl = mediaUrl,
                 canvasBitmap = bitmap,
                 fullSections = listOf(WikiSection("Overview", cleanText)),
@@ -305,7 +540,8 @@ class WikiRepository {
         description: String,
         badge: String,
         leadFact: String,
-        pageObj: JSONObject?
+        pageObj: JSONObject?,
+        extraHints: List<String>
     ): WikiArticle {
         val pageUrl = pageObj
             ?.optJSONObject("content_urls")
@@ -324,12 +560,14 @@ class WikiRepository {
 
         val bitmap = resolveBitmapWithFallback(thumbUrl, title)
         val leadSentences = SentenceSplitter.split(leadFact).ifEmpty { listOf(leadFact) }
+        val concepts = CuriosityFeedEngine.extractBroadConcepts(extraHints, title, description)
 
         return WikiArticle(
             title = title,
             description = description,
             sourceBadge = badge,
             summarySentences = leadSentences,
+            concepts = concepts,
             canvasUrl = thumbUrl,
             canvasBitmap = bitmap,
             fullSections = emptyList(),
@@ -338,7 +576,11 @@ class WikiRepository {
         )
     }
 
-    private fun fetchWikiArticleByTitle(title: String, badge: String): Result<WikiArticle> {
+    private fun fetchWikiArticleByTitle(
+        title: String,
+        badge: String,
+        extraHints: List<String> = emptyList()
+    ): Result<WikiArticle> {
         return runCatching {
             val encoded = URLEncoder.encode(title.replace(" ", "_"), "UTF-8")
             val summaryJson = httpGet("https://en.wikipedia.org/api/rest_v1/page/summary/$encoded")
@@ -365,12 +607,14 @@ class WikiRepository {
             require(sentences.isNotEmpty()) { "Empty summary for $cleanTitle" }
 
             val bitmap = resolveBitmapWithFallback(imageUrl, cleanTitle)
+            val concepts = CuriosityFeedEngine.extractBroadConcepts(extraHints, cleanTitle, description)
 
             WikiArticle(
                 title = cleanTitle,
                 description = description,
                 sourceBadge = badge,
                 summarySentences = sentences,
+                concepts = concepts,
                 canvasUrl = imageUrl,
                 canvasBitmap = bitmap,
                 fullSections = emptyList(),
@@ -406,12 +650,14 @@ class WikiRepository {
             require(sentences.isNotEmpty()) { "Empty article summary returned." }
 
             val bitmap = resolveBitmapWithFallback(imageUrl, title)
+            val concepts = CuriosityFeedEngine.extractBroadConcepts(emptyList(), title, description)
 
             WikiArticle(
                 title = title,
                 description = description,
                 sourceBadge = "RANDOM WIKI",
                 summarySentences = sentences,
+                concepts = concepts,
                 canvasUrl = imageUrl,
                 canvasBitmap = bitmap,
                 fullSections = emptyList(),
