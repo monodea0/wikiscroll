@@ -131,7 +131,6 @@ fun WikiCalmCanvasScreen() {
     val savedArticles = remember { mutableStateListOf<WikiArticle>() }
     val downloadedArticles = remember { mutableStateListOf<WikiArticle>() }
 
-    // User-controlled download count & max storage cap (not restricted to fixed presets)
     var desiredBatchCount by remember {
         mutableIntStateOf(offlinePrefs.getInt("desired_batch_count", 15))
     }
@@ -250,10 +249,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    /**
-     * Always maintains a 15-article warm pool in memory + persistent disk storage
-     * so opening the app or advancing cards never stalls on slow API responses.
-     */
     fun topUpWarmCache() {
         if (!NetworkMonitor.isOnline(context)) return
         val needed = WARM_CACHE_TARGET - warmPrefetchQueue.size
@@ -267,7 +262,6 @@ fun WikiCalmCanvasScreen() {
                         currentArticle?.sourceUrl?.let { add(it) }
                         addAll(seenUrls)
                         warmPrefetchQueue.forEach { add(it.sourceUrl) }
-                        // Keep dedicated offline downloads separate from the regular feed
                         downloadedArticles.forEach { add(it.sourceUrl) }
                     }
                     repository.fetchNextArticleForMode(
@@ -297,10 +291,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    /**
-     * Once online again: discards downloaded articles that were already read while offline,
-     * and automatically refills new unseen full articles to replace them.
-     */
     fun reconcileReadDownloadsWhenOnline() {
         if (!NetworkMonitor.isOnline(context) || readOfflineUrls.isEmpty() || isBatchDownloading) return
         val toDiscard = downloadedArticles.filter { it.sourceUrl in readOfflineUrls }
@@ -437,6 +427,25 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    fun skipToEndOfCurrentView() {
+        val active = currentArticle ?: return
+        speechEngine.pauseOrStop()
+        autoScrollEnabled = false
+        scope.launch {
+            if (!readingFullArticle) {
+                if (summaryScrollState.maxValue > 0) {
+                    summaryScrollState.animateScrollTo(summaryScrollState.maxValue)
+                }
+            } else {
+                val lastIdx = (fullArticleListState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                if (lastIdx > 0) {
+                    fullArticleListState.animateScrollToItem(lastIdx)
+                }
+            }
+        }
+        val _ = active
+    }
+
     fun openFullArticle() {
         val active = currentArticle ?: return
         readingFullArticle = true
@@ -560,7 +569,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    // Immediate startup from persisted warm cache + persisted downloads
     LaunchedEffect(Unit) {
         val persistedDownloads = downloadStore.loadAllArticles()
         if (persistedDownloads.isNotEmpty()) {
@@ -718,7 +726,7 @@ fun WikiCalmCanvasScreen() {
                                         }
                                         .nestedScroll(scrollToNextConnection)
                                         .verticalScroll(summaryScrollState)
-                                        .padding(bottom = 148.dp),
+                                        .padding(bottom = 160.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
                                     StatusBarEdgeCanvas(
@@ -822,6 +830,13 @@ fun WikiCalmCanvasScreen() {
                                                 active = isDownloaded,
                                                 onClick = { toggleDownloadArticle(article) }
                                             )
+
+                                            IconOnlyActionButton(
+                                                icon = Icons.Rounded.FastForward,
+                                                contentDescription = "Skip to end",
+                                                active = false,
+                                                onClick = { skipToEndOfCurrentView() }
+                                            )
                                         }
                                     }
 
@@ -906,7 +921,7 @@ fun WikiCalmCanvasScreen() {
                                 val flatBody = article.allBodySentences
                                 LazyColumn(
                                     state = fullArticleListState,
-                                    contentPadding = PaddingValues(bottom = 148.dp),
+                                    contentPadding = PaddingValues(bottom = 160.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier.fillMaxSize()
                                 ) {
@@ -925,15 +940,29 @@ fun WikiCalmCanvasScreen() {
                                                 onToggleTtsExpand = { ttsExpanded = !ttsExpanded },
                                                 onTogglePlayPause = { togglePlayPause() }
                                             )
-                                            Text(
-                                                text = article.title,
-                                                color = WikiPalette.TextPrimary,
-                                                fontFamily = FontFamily.Serif,
-                                                fontSize = 30.sp,
-                                                lineHeight = 36.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 22.dp)
-                                            )
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 22.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = article.title,
+                                                    color = WikiPalette.TextPrimary,
+                                                    fontFamily = FontFamily.Serif,
+                                                    fontSize = 30.sp,
+                                                    lineHeight = 36.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconOnlyActionButton(
+                                                    icon = Icons.Rounded.FastForward,
+                                                    contentDescription = "Skip to end",
+                                                    active = false,
+                                                    onClick = { skipToEndOfCurrentView() }
+                                                )
+                                            }
                                             HorizontalDivider(
                                                 color = WikiPalette.Divider,
                                                 modifier = Modifier.padding(horizontal = 22.dp)
@@ -1064,7 +1093,7 @@ fun WikiCalmCanvasScreen() {
 
                 AppTab.SAVES -> {
                     LazyColumn(
-                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 140.dp),
+                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 150.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
@@ -1219,7 +1248,7 @@ fun WikiCalmCanvasScreen() {
                         feedEngine.topRankedConcepts(7)
                     }
                     LazyColumn(
-                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 140.dp),
+                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 150.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
@@ -1401,6 +1430,23 @@ fun WikiCalmCanvasScreen() {
                     }
                 }
             }
+
+            // Smooth bottom edge dissolve behind the floating island
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(112.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                WikiPalette.Background.copy(alpha = 0.72f),
+                                WikiPalette.Background.copy(alpha = 0.96f)
+                            )
+                        )
+                    )
+            )
 
             Surface(
                 color = WikiPalette.Surface,
