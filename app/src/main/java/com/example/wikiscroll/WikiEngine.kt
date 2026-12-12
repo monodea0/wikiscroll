@@ -1,3 +1,4 @@
+
 package com.example.wikiscroll
 
 import android.content.Context
@@ -74,11 +75,6 @@ object NetworkMonitor {
     }
 }
 
-/**
- * Persistent disk store for both:
- * 1) Dedicated true offline downloads ("offline_downloads")
- * 2) Always-warm 15-article startup & prefetch pool ("warm_feed_cache")
- */
 class ArticleDiskStore(context: Context, folderName: String) {
     private val storeDir = File(context.applicationContext.filesDir, folderName).apply {
         if (!exists()) mkdirs()
@@ -424,7 +420,7 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
-    private val appUserAgent = "WikiScroll/0.9 (Android; https://github.com/wikiscroll)"
+    private val appUserAgent = "WikiScroll/1.0 (Android; https://github.com/wikiscroll)"
 
     suspend fun fetchNextArticleForMode(
         mode: FeedMode,
@@ -964,6 +960,8 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
         const val SYSTEM_DEFAULT_VOICE_ID = "__SYSTEM_DEFAULT__"
     }
 
+    private val appContext = context.applicationContext
+
     private val _activeSentenceIndex = MutableStateFlow(-1)
     override val activeSentenceIndex: StateFlow<Int> = _activeSentenceIndex.asStateFlow()
 
@@ -980,32 +978,62 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     override val selectedVoiceId: StateFlow<String?> = _selectedVoiceId.asStateFlow()
 
     private var voicesById: Map<String, Voice> = emptyMap()
-    private var defaultVoice: Voice? = null
     private var currentSentences: List<String> = emptyList()
     private var speechRate: Float = 1.15f
     private var tts: TextToSpeech? = null
+    private var probeTts: TextToSpeech? = null
 
     init {
-        tts = TextToSpeech(context.applicationContext) { status ->
+        initBoundToSystemDefaultEngine()
+    }
+
+    private fun initBoundToSystemDefaultEngine() {
+        var resolvedEnginePackage: String? = null
+        probeTts = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.US
-                tts?.setSpeechRate(speechRate)
-                defaultVoice = tts?.defaultVoice ?: tts?.voice
-                loadVoices()
-                attachListener()
-                _isReady.value = true
+                resolvedEnginePackage = probeTts?.defaultEngine
             }
+            runCatching { probeTts?.shutdown() }
+            probeTts = null
+
+            tts = if (!resolvedEnginePackage.isNullOrBlank()) {
+                TextToSpeech(appContext, ::onMainTtsReady, resolvedEnginePackage)
+            } else {
+                TextToSpeech(appContext, ::onMainTtsReady)
+            }
+        }
+    }
+
+    private fun onMainTtsReady(status: Int) {
+        if (status != TextToSpeech.SUCCESS) return
+        val engine = tts ?: return
+
+        applySystemDefaultVoiceAndLocale(engine)
+        engine.setSpeechRate(speechRate)
+        loadVoices()
+        attachListener()
+        _isReady.value = true
+    }
+
+    private fun applySystemDefaultVoiceAndLocale(engine: TextToSpeech) {
+        // Let the system default engine's own configured voice/locale win first
+        val sysVoice = engine.defaultVoice ?: engine.voice
+        if (sysVoice != null) {
+            runCatching { engine.voice = sysVoice }
+        } else {
+            runCatching { engine.language = Locale.getDefault() }
         }
     }
 
     private fun loadVoices() {
         val engine = tts ?: return
+        val activeDefaultVoice = engine.defaultVoice ?: engine.voice
         val voiceSet = engine.voices.orEmpty()
         val mapped = voiceSet
             .sortedWith(
-                compareBy<Voice> { if (it.locale.language == "en") 0 else 1 }
+                compareBy<Voice> { if (it.name == activeDefaultVoice?.name) 0 else 1 }
+                    .thenBy { if (it.locale.language == Locale.getDefault().language) 0 else 1 }
                     .thenBy { if (it.isNetworkConnectionRequired) 1 else 0 }
-                    .thenBy { it.locale.displayName }
                     .thenBy { it.name }
             )
             .take(24)
@@ -1063,6 +1091,11 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
         val engine = tts ?: return
         if (!_isReady.value || sentences.isEmpty()) return
 
+        if (_selectedVoiceId.value == SYSTEM_DEFAULT_VOICE_ID) {
+            applySystemDefaultVoiceAndLocale(engine)
+        }
+        engine.setSpeechRate(speechRate)
+
         engine.stop()
         currentSentences = sentences
         val safeStart = startIndex.coerceIn(0, sentences.lastIndex)
@@ -1086,8 +1119,7 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     override fun setVoice(voiceId: String) {
         val engine = tts ?: return
         if (voiceId == SYSTEM_DEFAULT_VOICE_ID) {
-            defaultVoice?.let { engine.voice = it }
-            engine.language = Locale.getDefault()
+            applySystemDefaultVoiceAndLocale(engine)
             _selectedVoiceId.value = SYSTEM_DEFAULT_VOICE_ID
             return
         }
@@ -1097,6 +1129,8 @@ class AndroidTtsSpeechEngine(context: Context) : SpeechEngine {
     }
 
     override fun shutdown() {
+        runCatching { probeTts?.shutdown() }
+        probeTts = null
         tts?.stop()
         tts?.shutdown()
         tts = null
