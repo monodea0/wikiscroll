@@ -460,14 +460,6 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    fun toggleFullArticleView() {
-        if (readingFullArticle) {
-            backToSummary()
-        } else {
-            openFullArticle()
-        }
-    }
-
     fun openFullArticle() {
         val active = currentArticle ?: return
         speechEngine.pauseOrStop()
@@ -488,6 +480,14 @@ fun WikiCalmCanvasScreen() {
             if (isTtsReady && readyArticle.allBodySentences.isNotEmpty()) {
                 speechEngine.speakFrom(readyArticle.allBodySentences, 0)
             }
+        }
+    }
+
+    fun toggleFullArticleView() {
+        if (readingFullArticle) {
+            backToSummary()
+        } else {
+            openFullArticle()
         }
     }
 
