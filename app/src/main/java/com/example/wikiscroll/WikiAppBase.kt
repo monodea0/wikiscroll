@@ -428,7 +428,7 @@ fun WikiCalmCanvasScreen() {
     }
 
     fun skipToEndOfCurrentView() {
-        val active = currentArticle ?: return
+        if (currentArticle == null) return
         speechEngine.pauseOrStop()
         autoScrollEnabled = false
         scope.launch {
@@ -443,7 +443,6 @@ fun WikiCalmCanvasScreen() {
                 }
             }
         }
-        val _ = active
     }
 
     fun openFullArticle() {
@@ -1431,7 +1430,6 @@ fun WikiCalmCanvasScreen() {
                 }
             }
 
-            // Smooth bottom edge dissolve behind the floating island
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
