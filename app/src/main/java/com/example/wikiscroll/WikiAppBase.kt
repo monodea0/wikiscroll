@@ -96,6 +96,7 @@ fun WikiCalmCanvasScreen() {
     }
 
     var currentTab by remember { mutableStateOf(AppTab.FEED) }
+    var feedMode by remember { mutableStateOf(FeedMode.FUN_FACTS) }
 
     var currentArticle by remember { mutableStateOf<WikiArticle?>(null) }
     val backStack = remember { mutableStateListOf<WikiArticle>() }
@@ -179,7 +180,7 @@ fun WikiCalmCanvasScreen() {
                     addAll(seenUrls)
                     prefetchQueue.forEach { add(it.sourceUrl) }
                 }
-                repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded).onSuccess { nextItem ->
+                repository.fetchNextArticleForMode(feedMode, affinityEngine, excluded).onSuccess { nextItem ->
                     if (prefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }) {
                         prefetchQueue.add(nextItem)
                         enrichInBackground(nextItem, updateCurrentIfMatch = false)
@@ -232,6 +233,32 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    fun switchFeedMode(newMode: FeedMode) {
+        if (feedMode == newMode) return
+        feedMode = newMode
+        prefetchQueue.clear()
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            val excluded = buildSet {
+                currentArticle?.sourceUrl?.let { add(it) }
+                addAll(seenUrls)
+            }
+            repository.fetchNextArticleForMode(newMode, affinityEngine, excluded)
+                .onSuccess { fetched ->
+                    activateArticle(
+                        next = fetched,
+                        autoPlay = isTtsReady,
+                        offlineMode = false,
+                        pushCurrentToBackStack = currentArticle != null
+                    )
+                }
+                .onFailure {
+                    isLoading = false
+                }
+        }
+    }
+
     fun returnToPreviousArticle() {
         if (backStack.isEmpty()) return
         val previous = backStack.removeAt(backStack.lastIndex)
@@ -270,7 +297,7 @@ fun WikiCalmCanvasScreen() {
                     currentArticle?.sourceUrl?.let { add(it) }
                     addAll(seenUrls)
                 }
-                repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded)
+                repository.fetchNextArticleForMode(feedMode, affinityEngine, excluded)
                     .onSuccess { fetched ->
                         activateArticle(
                             next = fetched,
@@ -419,7 +446,7 @@ fun WikiCalmCanvasScreen() {
                         addAll(seenUrls)
                         downloadedArticles.forEach { add(it.sourceUrl) }
                     }
-                    repository.fetchRankedRandomSummaryArticle(affinityEngine, excluded).onSuccess { fetched ->
+                    repository.fetchNextArticleForMode(feedMode, affinityEngine, excluded).onSuccess { fetched ->
                         val full = repository.fetchFullArticle(fetched).getOrElse { fetched }
                             .copy(isDownloaded = true)
                         if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
@@ -518,17 +545,14 @@ fun WikiCalmCanvasScreen() {
     Scaffold(
         containerColor = WikiPalette.Background,
         topBar = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(start = 22.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            if (currentTab != AppTab.FEED) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(start = 22.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = currentTab.title,
@@ -537,90 +561,6 @@ fun WikiCalmCanvasScreen() {
                         fontSize = 26.sp,
                         fontWeight = FontWeight.Bold
                     )
-
-                    if (currentTab == AppTab.FEED && backStack.isNotEmpty()) {
-                        AssistChip(
-                            onClick = { returnToPreviousArticle() },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.ChevronLeft,
-                                    contentDescription = "Previous Article",
-                                    tint = WikiPalette.Accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            },
-                            label = { Text("Previous", color = WikiPalette.Accent) }
-                        )
-                    }
-
-                    if (currentTab == AppTab.FEED && readingFullArticle) {
-                        AssistChip(
-                            onClick = {
-                                readingFullArticle = false
-                                horizontalDragPx = 0f
-                                nextGateDragPx = 0f
-                                currentArticle?.let {
-                                    if (isTtsReady) speechEngine.speakFrom(it.summarySentences, 0)
-                                }
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.ArrowBack,
-                                    contentDescription = null,
-                                    tint = WikiPalette.Accent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            label = { Text("Summary", color = WikiPalette.Accent) }
-                        )
-                    }
-                }
-
-                if (currentTab == AppTab.FEED && currentArticle != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Surface(
-                            color = WikiPalette.Elevated,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable { ttsExpanded = !ttsExpanded }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.RecordVoiceOver,
-                                    contentDescription = "Voice and Speed",
-                                    tint = if (ttsExpanded) WikiPalette.Accent else WikiPalette.TextPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-
-                        Surface(
-                            color = WikiPalette.Accent,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable { togglePlayPause() }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isSpeaking) {
-                                        Icons.Rounded.Pause
-                                    } else {
-                                        Icons.Rounded.PlayArrow
-                                    },
-                                    contentDescription = if (isSpeaking) "Pause" else "Play",
-                                    tint = WikiPalette.ButtonInk,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -681,75 +621,133 @@ fun WikiCalmCanvasScreen() {
                                         }
                                         .nestedScroll(scrollToNextConnection)
                                         .verticalScroll(summaryScrollState)
-                                        .padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 140.dp),
+                                        .padding(bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    CanvasCard(
+                                    // Edge-to-edge top canvas with floating top controls right on top of it
+                                    EdgeToEdgeCanvasWithOverlay(
                                         bitmap = article.canvasBitmap,
-                                        title = article.title
-                                    )
-
-                                    Text(
-                                        text = article.title,
-                                        color = WikiPalette.TextPrimary,
-                                        fontFamily = FontFamily.Serif,
-                                        fontSize = 28.sp,
-                                        lineHeight = 34.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-
-                                    if (article.description.isNotBlank()) {
-                                        Text(
-                                            text = article.description,
-                                            color = WikiPalette.TextDimmed,
-                                            fontSize = 14.sp
-                                        )
-                                    }
-
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        IconOnlyActionButton(
-                                            icon = Icons.Rounded.ThumbUp,
-                                            contentDescription = "Like",
-                                            active = reaction == ReactionState.LIKED,
-                                            onClick = { handleReactionClick(ReactionState.LIKED, article) }
-                                        )
-
-                                        IconOnlyActionButton(
-                                            icon = Icons.Rounded.ThumbDown,
-                                            contentDescription = "Dislike",
-                                            active = reaction == ReactionState.DISLIKED,
-                                            onClick = { handleReactionClick(ReactionState.DISLIKED, article) }
-                                        )
-
-                                        IconOnlyActionButton(
-                                            icon = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                                            contentDescription = "Save",
-                                            active = isSaved,
-                                            onClick = { toggleSaveArticle(article) }
-                                        )
-
-                                        IconOnlyActionButton(
-                                            icon = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                                            contentDescription = "Download",
-                                            active = isDownloaded,
-                                            onClick = { toggleDownloadArticle(article) }
-                                        )
-                                    }
-
-                                    HorizontalDivider(color = WikiPalette.Divider)
-
-                                    article.summarySentences.forEachIndexed { idx, sentence ->
-                                        SentenceRow(
-                                            sentence = sentence,
-                                            isCurrent = activeSentenceIndex == idx,
-                                            isPast = activeSentenceIndex >= 0 && idx < activeSentenceIndex,
-                                            onClick = {
-                                                speechEngine.speakFrom(article.summarySentences, idx)
+                                        title = article.title,
+                                        feedMode = feedMode,
+                                        onToggleMode = {
+                                            val nextMode = if (feedMode == FeedMode.FUN_FACTS) {
+                                                FeedMode.TRUE_RANDOM
+                                            } else {
+                                                FeedMode.FUN_FACTS
                                             }
+                                            switchFeedMode(nextMode)
+                                        },
+                                        canGoPrevious = backStack.isNotEmpty(),
+                                        onPrevious = { returnToPreviousArticle() },
+                                        isSpeaking = isSpeaking,
+                                        ttsExpanded = ttsExpanded,
+                                        onToggleTtsExpand = { ttsExpanded = !ttsExpanded },
+                                        onTogglePlayPause = { togglePlayPause() }
+                                    )
+
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 22.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Surface(
+                                                color = WikiPalette.HighlightBg,
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = article.sourceBadge,
+                                                    color = WikiPalette.Accent,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.2.sp,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            if (isOfflineFallback) {
+                                                Text(
+                                                    text = "OFFLINE",
+                                                    color = WikiPalette.Accent,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.2.sp
+                                                )
+                                            }
+                                        }
+
+                                        Text(
+                                            text = article.title,
+                                            color = WikiPalette.TextPrimary,
+                                            fontFamily = FontFamily.Serif,
+                                            fontSize = 28.sp,
+                                            lineHeight = 34.sp,
+                                            fontWeight = FontWeight.Bold
                                         )
+
+                                        if (article.description.isNotBlank()) {
+                                            Text(
+                                                text = article.description,
+                                                color = WikiPalette.TextDimmed,
+                                                fontSize = 14.sp
+                                            )
+                                        }
+
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(top = 2.dp)
+                                        ) {
+                                            IconOnlyActionButton(
+                                                icon = Icons.Rounded.ThumbUp,
+                                                contentDescription = "Like",
+                                                active = reaction == ReactionState.LIKED,
+                                                onClick = { handleReactionClick(ReactionState.LIKED, article) }
+                                            )
+
+                                            IconOnlyActionButton(
+                                                icon = Icons.Rounded.ThumbDown,
+                                                contentDescription = "Dislike",
+                                                active = reaction == ReactionState.DISLIKED,
+                                                onClick = { handleReactionClick(ReactionState.DISLIKED, article) }
+                                            )
+
+                                            IconOnlyActionButton(
+                                                icon = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                                contentDescription = "Save",
+                                                active = isSaved,
+                                                onClick = { toggleSaveArticle(article) }
+                                            )
+
+                                            IconOnlyActionButton(
+                                                icon = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                                contentDescription = "Download",
+                                                active = isDownloaded,
+                                                onClick = { toggleDownloadArticle(article) }
+                                            )
+                                        }
+                                    }
+
+                                    HorizontalDivider(
+                                        color = WikiPalette.Divider,
+                                        modifier = Modifier.padding(horizontal = 22.dp)
+                                    )
+
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 22.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        article.summarySentences.forEachIndexed { idx, sentence ->
+                                            SentenceRow(
+                                                sentence = sentence,
+                                                isCurrent = activeSentenceIndex == idx,
+                                                isPast = activeSentenceIndex >= 0 && idx < activeSentenceIndex,
+                                                onClick = {
+                                                    speechEngine.speakFrom(article.summarySentences, idx)
+                                                }
+                                            )
+                                        }
                                     }
 
                                     Surface(
@@ -757,6 +755,7 @@ fun WikiCalmCanvasScreen() {
                                         shape = RoundedCornerShape(18.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .padding(horizontal = 22.dp)
                                             .padding(top = 8.dp)
                                             .clip(RoundedCornerShape(18.dp))
                                             .pointerInput(article.sourceUrl) {
@@ -828,28 +827,42 @@ fun WikiCalmCanvasScreen() {
                                             containerColor = WikiPalette.Surface
                                         ),
                                         modifier = Modifier
-                                            .align(Alignment.TopStart)
-                                            .padding(start = 22.dp, top = 4.dp)
+                                            .align(Alignment.BottomStart)
+                                            .navigationBarsPadding()
+                                            .padding(start = 22.dp, bottom = 78.dp)
                                     )
                                 }
                             } else {
                                 val flatBody = article.allBodySentences
                                 LazyColumn(
                                     state = fullArticleListState,
-                                    contentPadding = PaddingValues(
-                                        start = 22.dp,
-                                        end = 22.dp,
-                                        top = 8.dp,
-                                        bottom = 140.dp
-                                    ),
+                                    contentPadding = PaddingValues(bottom = 140.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier.fillMaxSize()
                                 ) {
                                     item(key = "full_header") {
                                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            CanvasCard(
+                                            EdgeToEdgeCanvasWithOverlay(
                                                 bitmap = article.canvasBitmap,
-                                                title = article.title
+                                                title = article.title,
+                                                feedMode = feedMode,
+                                                onToggleMode = {
+                                                    val nextMode = if (feedMode == FeedMode.FUN_FACTS) {
+                                                        FeedMode.TRUE_RANDOM
+                                                    } else {
+                                                        FeedMode.FUN_FACTS
+                                                    }
+                                                    switchFeedMode(nextMode)
+                                                },
+                                                canGoPrevious = true,
+                                                onPrevious = {
+                                                    readingFullArticle = false
+                                                    horizontalDragPx = 0f
+                                                },
+                                                isSpeaking = isSpeaking,
+                                                ttsExpanded = ttsExpanded,
+                                                onToggleTtsExpand = { ttsExpanded = !ttsExpanded },
+                                                onTogglePlayPause = { togglePlayPause() }
                                             )
                                             Text(
                                                 text = article.title,
@@ -857,9 +870,13 @@ fun WikiCalmCanvasScreen() {
                                                 fontFamily = FontFamily.Serif,
                                                 fontSize = 30.sp,
                                                 lineHeight = 36.sp,
-                                                fontWeight = FontWeight.Bold
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 22.dp)
                                             )
-                                            HorizontalDivider(color = WikiPalette.Divider)
+                                            HorizontalDivider(
+                                                color = WikiPalette.Divider,
+                                                modifier = Modifier.padding(horizontal = 22.dp)
+                                            )
                                         }
                                     }
 
@@ -868,7 +885,7 @@ fun WikiCalmCanvasScreen() {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                modifier = Modifier.padding(vertical = 16.dp)
+                                                modifier = Modifier.padding(horizontal = 22.dp, vertical = 16.dp)
                                             ) {
                                                 CircularProgressIndicator(
                                                     color = WikiPalette.Accent,
@@ -892,7 +909,12 @@ fun WikiCalmCanvasScreen() {
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     letterSpacing = 1.4.sp,
-                                                    modifier = Modifier.padding(top = 12.dp, bottom = 2.dp)
+                                                    modifier = Modifier.padding(
+                                                        start = 22.dp,
+                                                        end = 22.dp,
+                                                        top = 12.dp,
+                                                        bottom = 2.dp
+                                                    )
                                                 )
                                             }
                                             itemsIndexed(section.sentences) { localIdx, sentence ->
@@ -904,7 +926,8 @@ fun WikiCalmCanvasScreen() {
                                                     onClick = {
                                                         autoScrollEnabled = true
                                                         speechEngine.speakFrom(flatBody, globalIdx)
-                                                    }
+                                                    },
+                                                    modifier = Modifier.padding(horizontal = 22.dp)
                                                 )
                                             }
                                             runningSentenceOffset += section.sentences.size
@@ -913,17 +936,18 @@ fun WikiCalmCanvasScreen() {
                                 }
                             }
 
-                            // Expandable TTS Voice & Speed Popover (includes System Default Voice)
+                            // Expandable TTS Voice & Speed Popover anchored over top-right canvas
                             AnimatedVisibility(
                                 visible = ttsExpanded,
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(top = 4.dp, end = 16.dp)
+                                    .statusBarsPadding()
+                                    .padding(top = 56.dp, end = 16.dp)
                             ) {
                                 Surface(
                                     color = WikiPalette.Elevated,
                                     shape = RoundedCornerShape(22.dp),
-                                    tonalElevation = 8.dp,
+                                    tonalElevation = 10.dp,
                                     modifier = Modifier.widthIn(min = 220.dp, max = 290.dp)
                                 ) {
                                     Column(
@@ -1136,6 +1160,40 @@ fun WikiCalmCanvasScreen() {
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
+                        item(key = "mode_settings") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Discovery Mode",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Fun Facts mixes Wikipedia DYK, On This Day, Unusual Articles, Wikimedia POTD, NASA APOD, and Atlas Obscura/Smithsonian RSS. True Random pulls pure random Wikipedia articles.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 13.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        FeedMode.entries.forEach { mode ->
+                                            FilterChip(
+                                                selected = feedMode == mode,
+                                                onClick = { switchFeedMode(mode) },
+                                                label = { Text(mode.label) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         item(key = "tts_settings") {
                             Surface(
                                 color = WikiPalette.Surface,
@@ -1153,7 +1211,7 @@ fun WikiCalmCanvasScreen() {
                                         fontSize = 16.sp
                                     )
                                     Text(
-                                        text = "Switch between your phone's System Default voice or installed voices, or open Android TTS settings to install higher-quality voices.",
+                                        text = "Use your phone's System Default voice or installed voices, or open Android TTS settings to pick a natural voice.",
                                         color = WikiPalette.TextDimmed,
                                         fontSize = 13.sp
                                     )
@@ -1309,13 +1367,14 @@ fun WikiCalmCanvasScreen() {
                         item(key = "about_settings") {
                             SettingsHubCard(
                                 title = "Attribution & Build",
-                                subtitle = "WikiCalmScroll v0.4 · Wikipedia content under CC BY-SA · Prefetch buffer: ${prefetchQueue.size}/3"
+                                subtitle = "WikiScroll v0.5 · ${feedMode.label} · Wikipedia CC BY-SA · Prefetch: ${prefetchQueue.size}/3"
                             )
                         }
                     }
                 }
             }
 
+            // Thicker, super-rounded icon-only floating island
             Surface(
                 color = WikiPalette.Surface,
                 shape = RoundedCornerShape(32.dp),
@@ -1356,6 +1415,168 @@ fun WikiCalmCanvasScreen() {
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EdgeToEdgeCanvasWithOverlay(
+    bitmap: Bitmap?,
+    title: String,
+    feedMode: FeedMode,
+    onToggleMode: () -> Unit,
+    canGoPrevious: Boolean,
+    onPrevious: () -> Unit,
+    isSpeaking: Boolean,
+    ttsExpanded: Boolean,
+    onToggleTtsExpand: () -> Unit,
+    onTogglePlayPause: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(310.dp)
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(WikiPalette.Elevated)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoStories,
+                        contentDescription = null,
+                        tint = WikiPalette.Accent,
+                        modifier = Modifier.size(34.dp)
+                    )
+                    Text(
+                        text = "ARCHIVE CANVAS",
+                        color = WikiPalette.TextDimmed,
+                        fontSize = 11.sp,
+                        letterSpacing = 1.4.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        // Top-left floating pills: Mode switcher + optional Previous button
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 14.dp, top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = WikiPalette.Background.copy(alpha = 0.84f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleMode)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (feedMode == FeedMode.FUN_FACTS) {
+                            Icons.Rounded.AutoAwesome
+                        } else {
+                            Icons.Rounded.Shuffle
+                        },
+                        contentDescription = "Switch Feed Mode",
+                        tint = WikiPalette.Accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = feedMode.label,
+                        color = WikiPalette.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            if (canGoPrevious) {
+                Surface(
+                    color = WikiPalette.Background.copy(alpha = 0.84f),
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onPrevious)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronLeft,
+                            contentDescription = "Previous Article",
+                            tint = WikiPalette.TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Top-right floating TTS controls sitting directly over the top edge of the canvas
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(end = 14.dp, top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = WikiPalette.Background.copy(alpha = 0.84f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleTtsExpand)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.RecordVoiceOver,
+                        contentDescription = "Voice and Speed",
+                        tint = if (ttsExpanded) WikiPalette.Accent else WikiPalette.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Surface(
+                color = WikiPalette.Accent.copy(alpha = 0.95f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onTogglePlayPause)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isSpeaking) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isSpeaking) "Pause" else "Play",
+                        tint = WikiPalette.ButtonInk,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }
@@ -1457,60 +1678,12 @@ private fun IconOnlyActionButton(
 }
 
 @Composable
-private fun CanvasCard(
-    bitmap: Bitmap?,
-    title: String
-) {
-    Surface(
-        color = WikiPalette.Surface,
-        shape = RoundedCornerShape(22.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(280.dp)
-    ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(WikiPalette.Elevated)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoStories,
-                        contentDescription = null,
-                        tint = WikiPalette.Accent,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Text(
-                        text = "ARCHIVE CANVAS",
-                        color = WikiPalette.TextDimmed,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.4.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun SentenceRow(
     sentence: String,
     isCurrent: Boolean,
     isPast: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val highlightBg by animateColorAsState(
         targetValue = if (isCurrent) WikiPalette.HighlightBg else Color.Transparent,
@@ -1531,7 +1704,7 @@ private fun SentenceRow(
         fontSize = 19.sp,
         lineHeight = 30.sp,
         fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(highlightBg)
