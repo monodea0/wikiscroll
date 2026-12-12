@@ -1,6 +1,9 @@
 package com.example.wikiscroll
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
@@ -39,6 +42,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
@@ -65,6 +70,8 @@ private object WikiPalette {
     val ButtonInk = Color(0xFF1A1612)
 }
 
+private const val WARM_CACHE_TARGET = 15
+
 @Composable
 fun WikiAppBase() {
     MaterialTheme(
@@ -88,6 +95,11 @@ fun WikiCalmCanvasScreen() {
     val repository = remember { WikiRepository() }
     val speechEngine = remember { AndroidTtsSpeechEngine(context) }
     val feedEngine = remember { CuriosityFeedEngine(context) }
+    val downloadStore = remember { ArticleDiskStore(context, "offline_downloads") }
+    val warmStore = remember { ArticleDiskStore(context, "warm_feed_cache") }
+    val offlinePrefs = remember {
+        context.applicationContext.getSharedPreferences("wikiscroll_offline_prefs", Context.MODE_PRIVATE)
+    }
 
     DisposableEffect(Unit) {
         onDispose { speechEngine.shutdown() }
@@ -98,11 +110,17 @@ fun WikiCalmCanvasScreen() {
 
     var currentArticle by remember { mutableStateOf<WikiArticle?>(null) }
     val seenUrls = remember { mutableStateListOf<String>() }
+    val readOfflineUrls = remember {
+        mutableStateListOf<String>().apply {
+            addAll(offlinePrefs.getStringSet("read_offline_urls", emptySet()).orEmpty())
+        }
+    }
     val recentBadges = remember { mutableStateListOf<String>() }
     val recentConcepts = remember { mutableStateListOf<String>() }
-    val prefetchQueue = remember { mutableStateListOf<WikiArticle>() }
+    val warmPrefetchQueue = remember { mutableStateListOf<WikiArticle>() }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isOfflineBanner by remember { mutableStateOf(false) }
 
     var readingFullArticle by remember { mutableStateOf(false) }
     var autoScrollEnabled by remember { mutableStateOf(true) }
@@ -112,6 +130,16 @@ fun WikiCalmCanvasScreen() {
     var reaction by remember { mutableStateOf(ReactionState.NONE) }
     val savedArticles = remember { mutableStateListOf<WikiArticle>() }
     val downloadedArticles = remember { mutableStateListOf<WikiArticle>() }
+
+    // User-controlled download count & max storage cap (not restricted to fixed presets)
+    var desiredBatchCount by remember {
+        mutableIntStateOf(offlinePrefs.getInt("desired_batch_count", 15))
+    }
+    var maxDownloadCap by remember {
+        mutableIntStateOf(offlinePrefs.getInt("max_download_cap", 50))
+    }
+    var isBatchDownloading by remember { mutableStateOf(false) }
+    var batchProgressText by remember { mutableStateOf<String?>(null) }
     var engineTick by remember { mutableIntStateOf(0) }
 
     val activeSentenceIndex by speechEngine.activeSentenceIndex.collectAsState()
@@ -137,9 +165,21 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
-    fun recordHistory(article: WikiArticle) {
+    fun persistOfflinePrefs() {
+        offlinePrefs.edit()
+            .putInt("desired_batch_count", desiredBatchCount)
+            .putInt("max_download_cap", maxDownloadCap)
+            .putStringSet("read_offline_urls", readOfflineUrls.toSet())
+            .apply()
+    }
+
+    fun recordHistory(article: WikiArticle, fromDownloads: Boolean) {
         if (article.sourceUrl !in seenUrls) {
             seenUrls.add(article.sourceUrl)
+        }
+        if (fromDownloads && article.sourceUrl !in readOfflineUrls) {
+            readOfflineUrls.add(article.sourceUrl)
+            persistOfflinePrefs()
         }
         recentBadges.add(article.sourceBadge)
         if (recentBadges.size > 8) recentBadges.removeAt(0)
@@ -184,51 +224,150 @@ fun WikiCalmCanvasScreen() {
         engineTick++
     }
 
+    fun enforceDownloadCapIfNeeded() {
+        if (downloadedArticles.size <= maxDownloadCap) return
+        scope.launch {
+            while (downloadedArticles.size > maxDownloadCap) {
+                val overflow = downloadedArticles.removeAt(downloadedArticles.lastIndex)
+                downloadStore.removeArticle(overflow.sourceUrl)
+            }
+        }
+    }
+
     fun enrichInBackground(target: WikiArticle, updateCurrentIfMatch: Boolean = true) {
         if (target.isFullArticleLoaded) return
         scope.launch {
             repository.fetchFullArticle(target).onSuccess { enriched ->
+                warmStore.saveArticle(enriched)
                 if (updateCurrentIfMatch && currentArticle?.sourceUrl == enriched.sourceUrl) {
                     currentArticle = enriched
                 }
-                val idx = prefetchQueue.indexOfFirst { it.sourceUrl == enriched.sourceUrl }
+                val idx = warmPrefetchQueue.indexOfFirst { it.sourceUrl == enriched.sourceUrl }
                 if (idx >= 0) {
-                    prefetchQueue[idx] = enriched
+                    warmPrefetchQueue[idx] = enriched
                 }
             }
         }
     }
 
-    fun topUpPrefetchQueue() {
+    /**
+     * Always maintains a 15-article warm pool in memory + persistent disk storage
+     * so opening the app or advancing cards never stalls on slow API responses.
+     */
+    fun topUpWarmCache() {
+        if (!NetworkMonitor.isOnline(context)) return
+        val needed = WARM_CACHE_TARGET - warmPrefetchQueue.size
+        if (needed <= 0) return
+
         scope.launch {
-            var attempts = 0
-            while (prefetchQueue.size < 3 && attempts < 8) {
-                attempts++
-                val excluded = buildSet {
-                    currentArticle?.sourceUrl?.let { add(it) }
-                    addAll(seenUrls)
-                    prefetchQueue.forEach { add(it.sourceUrl) }
+            val batchSize = needed.coerceAtMost(5)
+            val jobs = (1..batchSize).map {
+                async {
+                    val excluded = buildSet {
+                        currentArticle?.sourceUrl?.let { add(it) }
+                        addAll(seenUrls)
+                        warmPrefetchQueue.forEach { add(it.sourceUrl) }
+                        // Keep dedicated offline downloads separate from the regular feed
+                        downloadedArticles.forEach { add(it.sourceUrl) }
+                    }
+                    repository.fetchNextArticleForMode(
+                        mode = feedMode,
+                        feedEngine = feedEngine,
+                        excludedUrls = excluded,
+                        recentBadges = recentBadges.toList(),
+                        recentConcepts = recentConcepts.toList()
+                    ).getOrNull()
                 }
-                repository.fetchNextArticleForMode(
-                    mode = feedMode,
-                    feedEngine = feedEngine,
-                    excludedUrls = excluded,
-                    recentBadges = recentBadges.toList(),
-                    recentConcepts = recentConcepts.toList()
-                ).onSuccess { nextItem ->
-                    if (prefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }) {
-                        prefetchQueue.add(nextItem)
-                        enrichInBackground(nextItem, updateCurrentIfMatch = false)
+            }
+
+            val fetchedItems = jobs.awaitAll().filterNotNull()
+            for (nextItem in fetchedItems) {
+                if (warmPrefetchQueue.size < WARM_CACHE_TARGET &&
+                    warmPrefetchQueue.none { it.sourceUrl == nextItem.sourceUrl }
+                ) {
+                    warmPrefetchQueue.add(nextItem)
+                    warmStore.saveArticle(nextItem)
+                    enrichInBackground(nextItem, updateCurrentIfMatch = false)
+                }
+            }
+
+            if (warmPrefetchQueue.size < WARM_CACHE_TARGET && fetchedItems.isNotEmpty()) {
+                topUpWarmCache()
+            }
+        }
+    }
+
+    /**
+     * Once online again: discards downloaded articles that were already read while offline,
+     * and automatically refills new unseen full articles to replace them.
+     */
+    fun reconcileReadDownloadsWhenOnline() {
+        if (!NetworkMonitor.isOnline(context) || readOfflineUrls.isEmpty() || isBatchDownloading) return
+        val toDiscard = downloadedArticles.filter { it.sourceUrl in readOfflineUrls }
+        if (toDiscard.isEmpty()) {
+            readOfflineUrls.clear()
+            persistOfflinePrefs()
+            return
+        }
+
+        val replaceCount = toDiscard.size
+        scope.launch {
+            isBatchDownloading = true
+            batchProgressText = "Refilling $replaceCount..."
+            try {
+                for (item in toDiscard) {
+                    downloadedArticles.removeAll { it.sourceUrl == item.sourceUrl }
+                    downloadStore.removeArticle(item.sourceUrl)
+                }
+                readOfflineUrls.clear()
+                persistOfflinePrefs()
+
+                var refilled = 0
+                var attempts = 0
+                while (NetworkMonitor.isOnline(context) &&
+                    refilled < replaceCount &&
+                    downloadedArticles.size < maxDownloadCap &&
+                    attempts < replaceCount * 5
+                ) {
+                    attempts++
+                    val excluded = buildSet {
+                        currentArticle?.sourceUrl?.let { add(it) }
+                        addAll(seenUrls)
+                        downloadedArticles.forEach { add(it.sourceUrl) }
+                    }
+                    repository.fetchNextArticleForMode(
+                        mode = feedMode,
+                        feedEngine = feedEngine,
+                        excludedUrls = excluded,
+                        recentBadges = recentBadges.toList(),
+                        recentConcepts = recentConcepts.toList()
+                    ).onSuccess { fresh ->
+                        val full = repository.fetchFullArticle(fresh).getOrElse { fresh }
+                            .copy(isDownloaded = true)
+                        if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                            downloadStore.saveArticle(full)
+                            downloadedArticles.add(0, full)
+                            refilled++
+                            batchProgressText = "$refilled/$replaceCount"
+                        }
                     }
                 }
+            } finally {
+                isBatchDownloading = false
+                batchProgressText = null
             }
         }
     }
 
-    fun activateArticle(next: WikiArticle, autoPlay: Boolean = true) {
+    fun activateArticle(
+        next: WikiArticle,
+        autoPlay: Boolean = true,
+        fromDownloads: Boolean = false
+    ) {
         speechEngine.pauseOrStop()
-        recordHistory(next)
+        recordHistory(next, fromDownloads = fromDownloads)
         currentArticle = next
+        isOfflineBanner = fromDownloads || !NetworkMonitor.isOnline(context)
         readingFullArticle = false
         reaction = ReactionState.NONE
         autoScrollEnabled = true
@@ -240,12 +379,18 @@ fun WikiCalmCanvasScreen() {
         scope.launch {
             summaryScrollState.scrollTo(0)
             fullArticleListState.scrollToItem(0)
+            if (!fromDownloads) {
+                warmStore.removeArticle(next.sourceUrl)
+            }
         }
 
-        if (!next.isFullArticleLoaded) {
-            enrichInBackground(next, updateCurrentIfMatch = true)
+        if (NetworkMonitor.isOnline(context)) {
+            reconcileReadDownloadsWhenOnline()
+            if (!next.isFullArticleLoaded) {
+                enrichInBackground(next, updateCurrentIfMatch = true)
+            }
+            topUpWarmCache()
         }
-        topUpPrefetchQueue()
 
         if (autoPlay && isTtsReady) {
             speechEngine.speakFrom(next.summarySentences, 0)
@@ -259,20 +404,22 @@ fun WikiCalmCanvasScreen() {
             nextGateDragPx = 0f
             readingFullArticle = false
 
-            while (prefetchQueue.isNotEmpty() && prefetchQueue.first().sourceUrl in seenUrls) {
-                prefetchQueue.removeAt(0)
+            while (warmPrefetchQueue.isNotEmpty() && warmPrefetchQueue.first().sourceUrl in seenUrls) {
+                val stale = warmPrefetchQueue.removeAt(0)
+                warmStore.removeArticle(stale.sourceUrl)
             }
 
-            if (prefetchQueue.isNotEmpty()) {
-                val next = prefetchQueue.removeAt(0)
-                activateArticle(next, autoPlay = autoPlay)
-                topUpPrefetchQueue()
+            if (warmPrefetchQueue.isNotEmpty()) {
+                val next = warmPrefetchQueue.removeAt(0)
+                activateArticle(next, autoPlay = autoPlay, fromDownloads = false)
+                topUpWarmCache()
             } else {
                 isLoading = true
                 errorMessage = null
                 val excluded = buildSet {
                     currentArticle?.sourceUrl?.let { add(it) }
                     addAll(seenUrls)
+                    downloadedArticles.forEach { add(it.sourceUrl) }
                 }
                 repository.fetchNextArticleForMode(
                     mode = feedMode,
@@ -281,10 +428,10 @@ fun WikiCalmCanvasScreen() {
                     recentBadges = recentBadges.toList(),
                     recentConcepts = recentConcepts.toList()
                 )
-                    .onSuccess { fetched -> activateArticle(fetched, autoPlay = autoPlay) }
+                    .onSuccess { fetched -> activateArticle(fetched, autoPlay = autoPlay, fromDownloads = false) }
                     .onFailure { err ->
                         isLoading = false
-                        errorMessage = err.message ?: "Failed to load article."
+                        errorMessage = err.message ?: "Offline — open Saves to read your downloaded articles."
                     }
             }
         }
@@ -299,7 +446,7 @@ fun WikiCalmCanvasScreen() {
 
         scope.launch {
             fullArticleListState.scrollToItem(0)
-            val readyArticle = if (active.isFullArticleLoaded) {
+            val readyArticle = if (active.isFullArticleLoaded || !NetworkMonitor.isOnline(context)) {
                 active
             } else {
                 repository.fetchFullArticle(active).getOrElse { active }.also {
@@ -308,6 +455,96 @@ fun WikiCalmCanvasScreen() {
             }
             if (isTtsReady && readyArticle.allBodySentences.isNotEmpty()) {
                 speechEngine.speakFrom(readyArticle.allBodySentences, 0)
+            }
+        }
+    }
+
+    fun toggleDownloadArticle(target: WikiArticle) {
+        scope.launch {
+            val existingIdx = downloadedArticles.indexOfFirst { it.sourceUrl == target.sourceUrl }
+            if (existingIdx >= 0) {
+                downloadedArticles.removeAt(existingIdx)
+                downloadStore.removeArticle(target.sourceUrl)
+                readOfflineUrls.remove(target.sourceUrl)
+                persistOfflinePrefs()
+                if (currentArticle?.sourceUrl == target.sourceUrl) {
+                    currentArticle = currentArticle?.copy(isDownloaded = false)
+                }
+            } else {
+                val fullReady = if (target.isFullArticleLoaded || !NetworkMonitor.isOnline(context)) {
+                    target
+                } else {
+                    repository.fetchFullArticle(target).getOrElse { target }
+                }.copy(isDownloaded = true)
+
+                downloadStore.saveArticle(fullReady)
+                downloadedArticles.add(0, fullReady)
+                enforceDownloadCapIfNeeded()
+                if (currentArticle?.sourceUrl == fullReady.sourceUrl) {
+                    currentArticle = fullReady
+                }
+            }
+        }
+    }
+
+    fun batchDownloadUnseen(requestedCount: Int) {
+        if (isBatchDownloading) return
+        if (requestedCount > maxDownloadCap) {
+            maxDownloadCap = requestedCount
+            persistOfflinePrefs()
+        }
+
+        scope.launch {
+            isBatchDownloading = true
+            batchProgressText = "0/$requestedCount"
+            try {
+                if (NetworkMonitor.isOnline(context) && readOfflineUrls.isNotEmpty()) {
+                    val toDiscard = downloadedArticles.filter { it.sourceUrl in readOfflineUrls }
+                    for (item in toDiscard) {
+                        downloadedArticles.removeAll { it.sourceUrl == item.sourceUrl }
+                        downloadStore.removeArticle(item.sourceUrl)
+                    }
+                    readOfflineUrls.clear()
+                    persistOfflinePrefs()
+                }
+
+                var added = 0
+                var attempts = 0
+                val maxAttempts = requestedCount * 6
+
+                while (NetworkMonitor.isOnline(context) &&
+                    added < requestedCount &&
+                    downloadedArticles.size < maxDownloadCap &&
+                    attempts < maxAttempts
+                ) {
+                    attempts++
+                    val excluded = buildSet {
+                        currentArticle?.sourceUrl?.let { add(it) }
+                        addAll(seenUrls)
+                        warmPrefetchQueue.forEach { add(it.sourceUrl) }
+                        downloadedArticles.forEach { add(it.sourceUrl) }
+                    }
+                    repository.fetchNextArticleForMode(
+                        mode = feedMode,
+                        feedEngine = feedEngine,
+                        excludedUrls = excluded,
+                        recentBadges = recentBadges.toList(),
+                        recentConcepts = recentConcepts.toList()
+                    ).onSuccess { fetched ->
+                        val full = repository.fetchFullArticle(fetched).getOrElse { fetched }
+                            .copy(isDownloaded = true)
+                        if (downloadedArticles.none { it.sourceUrl == full.sourceUrl }) {
+                            downloadStore.saveArticle(full)
+                            downloadedArticles.add(0, full)
+                            added++
+                            batchProgressText = "$added/$requestedCount"
+                        }
+                    }
+                }
+                enforceDownloadCapIfNeeded()
+            } finally {
+                isBatchDownloading = false
+                batchProgressText = null
             }
         }
     }
@@ -323,8 +560,22 @@ fun WikiCalmCanvasScreen() {
         }
     }
 
+    // Immediate startup from persisted warm cache + persisted downloads
     LaunchedEffect(Unit) {
-        if (currentArticle == null) {
+        val persistedDownloads = downloadStore.loadAllArticles()
+        if (persistedDownloads.isNotEmpty()) {
+            downloadedArticles.clear()
+            downloadedArticles.addAll(persistedDownloads)
+        }
+
+        val persistedWarm = warmStore.loadAllArticles()
+        if (persistedWarm.isNotEmpty()) {
+            warmPrefetchQueue.clear()
+            warmPrefetchQueue.addAll(persistedWarm.take(WARM_CACHE_TARGET))
+            val firstWarm = warmPrefetchQueue.removeAt(0)
+            activateArticle(firstWarm, autoPlay = isTtsReady, fromDownloads = false)
+            topUpWarmCache()
+        } else if (currentArticle == null) {
             advanceToNextArticle(autoPlay = isTtsReady)
         }
     }
@@ -424,12 +675,19 @@ fun WikiCalmCanvasScreen() {
                                 modifier = Modifier
                                     .align(Alignment.Center)
                                     .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(errorMessage!!, color = WikiPalette.TextPrimary)
-                                Spacer(Modifier.height(12.dp))
-                                Button(onClick = { advanceToNextArticle(autoPlay = true) }) {
-                                    Text("Retry")
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(onClick = { advanceToNextArticle(autoPlay = true) }) {
+                                        Text("Retry")
+                                    }
+                                    if (downloadedArticles.isNotEmpty()) {
+                                        FilledTonalButton(onClick = { currentTab = AppTab.SAVES }) {
+                                            Text("Open Downloads (${downloadedArticles.size})")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -473,7 +731,8 @@ fun WikiCalmCanvasScreen() {
                                             } else {
                                                 FeedMode.FUN_FACTS
                                             }
-                                            prefetchQueue.clear()
+                                            warmPrefetchQueue.clear()
+                                            scope.launch { warmStore.clearAll() }
                                             advanceToNextArticle(autoPlay = true)
                                         },
                                         isSpeaking = isSpeaking,
@@ -486,18 +745,32 @@ fun WikiCalmCanvasScreen() {
                                         modifier = Modifier.padding(horizontal = 22.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Surface(
-                                            color = WikiPalette.HighlightBg,
-                                            shape = RoundedCornerShape(8.dp)
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = article.sourceBadge,
-                                                color = WikiPalette.Accent,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                letterSpacing = 1.2.sp,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                            )
+                                            Surface(
+                                                color = WikiPalette.HighlightBg,
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = article.sourceBadge,
+                                                    color = WikiPalette.Accent,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.2.sp,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            if (isOfflineBanner) {
+                                                Text(
+                                                    text = if (isDownloaded) "OFFLINE DOWNLOAD" else "CACHED",
+                                                    color = WikiPalette.Accent,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.2.sp
+                                                )
+                                            }
                                         }
 
                                         Text(
@@ -547,13 +820,7 @@ fun WikiCalmCanvasScreen() {
                                                 icon = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
                                                 contentDescription = "Download",
                                                 active = isDownloaded,
-                                                onClick = {
-                                                    if (isDownloaded) {
-                                                        downloadedArticles.removeAll { it.sourceUrl == article.sourceUrl }
-                                                    } else {
-                                                        downloadedArticles.add(0, article.copy(isDownloaded = true))
-                                                    }
-                                                }
+                                                onClick = { toggleDownloadArticle(article) }
                                             )
                                         }
                                     }
@@ -797,17 +1064,134 @@ fun WikiCalmCanvasScreen() {
 
                 AppTab.SAVES -> {
                     LazyColumn(
-                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 120.dp),
+                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 140.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
+                        item(key = "downloads_panel") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "OFFLINE DOWNLOADS (${downloadedArticles.size}/$maxDownloadCap)",
+                                            color = WikiPalette.Accent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.4.sp
+                                        )
+
+                                        FilledTonalButton(
+                                            onClick = { batchDownloadUnseen(desiredBatchCount) },
+                                            enabled = !isBatchDownloading,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isBatchDownloading) {
+                                                    batchProgressText ?: "Downloading..."
+                                                } else {
+                                                    "Download $desiredBatchCount"
+                                                },
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    }
+
+                                    Text(
+                                        text = "Dedicated offline shelf (separate from your feed). Items you read offline stay until you reconnect, then auto-discard & refill.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 12.sp
+                                    )
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OutlinedIconButton(
+                                            onClick = {
+                                                desiredBatchCount = (desiredBatchCount - 1).coerceAtLeast(1)
+                                                persistOfflinePrefs()
+                                            },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease count", modifier = Modifier.size(16.dp))
+                                        }
+                                        Text(
+                                            text = "$desiredBatchCount articles",
+                                            color = WikiPalette.TextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp
+                                        )
+                                        OutlinedIconButton(
+                                            onClick = {
+                                                desiredBatchCount = (desiredBatchCount + 1).coerceAtMost(200)
+                                                if (desiredBatchCount > maxDownloadCap) maxDownloadCap = desiredBatchCount
+                                                persistOfflinePrefs()
+                                            },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = "Increase count", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf(10, 25, 50, 100).forEach { quick ->
+                                            FilterChip(
+                                                selected = desiredBatchCount == quick,
+                                                onClick = {
+                                                    desiredBatchCount = quick
+                                                    if (quick > maxDownloadCap) maxDownloadCap = quick
+                                                    persistOfflinePrefs()
+                                                },
+                                                label = { Text("$quick", fontSize = 12.sp) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (downloadedArticles.isEmpty()) {
+                            item(key = "empty_downloads") {
+                                Text(
+                                    text = "No offline downloads yet. Choose any number above and tap Download.",
+                                    color = WikiPalette.TextDimmed,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        } else {
+                            itemsIndexed(downloadedArticles, key = { _, it -> "dl_${it.sourceUrl}" }) { _, item ->
+                                val isRead = item.sourceUrl in readOfflineUrls
+                                ShelfArticleCard(
+                                    article = item,
+                                    badge = if (isRead) "READ · AUTO-REPLACES WHEN ONLINE" else "OFFLINE READY",
+                                    onOpen = {
+                                        currentTab = AppTab.FEED
+                                        activateArticle(item, autoPlay = true, fromDownloads = true)
+                                    },
+                                    onRemove = { toggleDownloadArticle(item) }
+                                )
+                            }
+                        }
+
                         item(key = "saved_header") {
                             Text(
                                 text = "SAVED (${savedArticles.size})",
                                 color = WikiPalette.Accent,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.4.sp
+                                letterSpacing = 1.4.sp,
+                                modifier = Modifier.padding(top = 12.dp)
                             )
                         }
                         if (savedArticles.isEmpty()) {
@@ -815,12 +1199,13 @@ fun WikiCalmCanvasScreen() {
                                 Text("No saved articles yet.", color = WikiPalette.TextDimmed)
                             }
                         } else {
-                            itemsIndexed(savedArticles) { _, item ->
+                            itemsIndexed(savedArticles, key = { _, it -> "sv_${it.sourceUrl}" }) { _, item ->
                                 ShelfArticleCard(
                                     article = item,
+                                    badge = null,
                                     onOpen = {
                                         currentTab = AppTab.FEED
-                                        activateArticle(item, autoPlay = true)
+                                        activateArticle(item, autoPlay = true, fromDownloads = false)
                                     },
                                     onRemove = { handleToggleSave(item) }
                                 )
@@ -833,51 +1218,183 @@ fun WikiCalmCanvasScreen() {
                     val topConcepts = remember(currentTab, engineTick) {
                         feedEngine.topRankedConcepts(7)
                     }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 24.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 12.dp, bottom = 140.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize()
                     ) {
-                        Surface(
-                            color = WikiPalette.Surface,
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                        item(key = "download_limit_card") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    text = "Curiosity Feed Engine",
-                                    color = WikiPalette.TextPrimary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 16.sp
-                                )
-                                Text(
-                                    text = "Combines broad concept affinity (0.95x daily decay), source/concept diversity, and exploration jitter so the feed stays fresh without locking onto hyper-specific tags.",
-                                    color = WikiPalette.TextDimmed,
-                                    fontSize = 13.sp
-                                )
-                                Text(
-                                    text = if (topConcepts.isEmpty()) {
-                                        "No concept signals yet. Like, dislike, or save articles to shape your feed."
-                                    } else {
-                                        topConcepts.joinToString(" · ") { (concept, w) ->
-                                            val sign = if (w >= 0) "+" else ""
-                                            "$concept ($sign${String.format(Locale.US, "%.1f", w)})"
-                                        }
-                                    },
-                                    color = WikiPalette.TextPrimary,
-                                    fontSize = 13.sp
-                                )
-                                OutlinedButton(
-                                    onClick = {
-                                        feedEngine.clearAll()
-                                        engineTick++
-                                    }
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Reset Concept Engine")
+                                    Text(
+                                        text = "Offline Storage Limit ($maxDownloadCap articles)",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Downloads stay permanently on disk until they exceed this limit or get replaced after reading when online.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 13.sp
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        OutlinedIconButton(
+                                            onClick = {
+                                                maxDownloadCap = (maxDownloadCap - 5).coerceAtLeast(5)
+                                                if (desiredBatchCount > maxDownloadCap) desiredBatchCount = maxDownloadCap
+                                                persistOfflinePrefs()
+                                                enforceDownloadCapIfNeeded()
+                                            },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease cap", modifier = Modifier.size(16.dp))
+                                        }
+                                        Text(
+                                            text = "Cap: $maxDownloadCap",
+                                            color = WikiPalette.TextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp
+                                        )
+                                        OutlinedIconButton(
+                                            onClick = {
+                                                maxDownloadCap = (maxDownloadCap + 5).coerceAtMost(250)
+                                                persistOfflinePrefs()
+                                            },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = "Increase cap", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "warm_cache_card") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Persistent Warm Cache (${warmPrefetchQueue.size}/$WARM_CACHE_TARGET ready)",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = "Keeps up to 15 articles pre-loaded on disk across restarts so the feed opens instantly without API waits.",
+                                        color = WikiPalette.TextDimmed,
+                                        fontSize = 13.sp
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                warmStore.clearAll()
+                                                warmPrefetchQueue.clear()
+                                                topUpWarmCache()
+                                            }
+                                        }
+                                    ) {
+                                        Text("Clear & Refill Warm Cache")
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "engine_card") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Curiosity Feed Engine",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Text(
+                                        text = if (topConcepts.isEmpty()) {
+                                            "No concept signals yet. Like, dislike, or save articles to shape your feed."
+                                        } else {
+                                            topConcepts.joinToString(" · ") { (concept, w) ->
+                                                val sign = if (w >= 0) "+" else ""
+                                                "$concept ($sign${String.format(Locale.US, "%.1f", w)})"
+                                            }
+                                        },
+                                        color = WikiPalette.TextPrimary,
+                                        fontSize = 13.sp
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            feedEngine.clearAll()
+                                            engineTick++
+                                        }
+                                    ) {
+                                        Text("Reset Concept Engine")
+                                    }
+                                }
+                            }
+                        }
+
+                        item(key = "tts_card") {
+                            Surface(
+                                color = WikiPalette.Surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Voice & Text-to-Speech",
+                                        color = WikiPalette.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 16.sp
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                speechEngine.setVoice(AndroidTtsSpeechEngine.SYSTEM_DEFAULT_VOICE_ID)
+                                            }
+                                        ) {
+                                            Text("Use System Default")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val intent = Intent("com.android.settings.TTS_SETTINGS")
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                runCatching { context.startActivity(intent) }
+                                                    .onFailure {
+                                                        context.startActivity(
+                                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        )
+                                                    }
+                                            }
+                                        ) {
+                                            Text("System TTS Settings")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1096,6 +1613,7 @@ private fun StatusBarEdgeCanvas(
 @Composable
 private fun ShelfArticleCard(
     article: WikiArticle,
+    badge: String?,
     onOpen: () -> Unit,
     onRemove: () -> Unit
 ) {
@@ -1116,6 +1634,16 @@ private fun ShelfArticleCard(
                     .weight(1f)
                     .padding(end = 10.dp)
             ) {
+                if (badge != null) {
+                    Text(
+                        text = badge,
+                        color = WikiPalette.Accent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.2.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                }
                 Text(
                     text = article.title,
                     color = WikiPalette.TextPrimary,
