@@ -3,6 +3,8 @@ package com.example.wikiscroll
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -11,10 +13,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.text.BreakIterator
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -56,12 +62,151 @@ data class WikiArticle(
         get() = fullSections.flatMap { it.sentences }
 }
 
+object NetworkMonitor {
+    fun isOnline(context: Context): Boolean {
+        return runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+}
+
 /**
- * Hybrid Curiosity Ranker for WikiScroll:
- * 1) Broad concept affinity with 0.95^days decay (Like +4.0, Dislike -4.5, Save +6.0)
- * 2) Source & concept diversity bonus to avoid repetitive back-to-back items
- * 3) Serendipity / novelty boost + controlled exploration jitter
+ * Persistent disk store for both:
+ * 1) Dedicated true offline downloads ("offline_downloads")
+ * 2) Always-warm 15-article startup & prefetch pool ("warm_feed_cache")
  */
+class ArticleDiskStore(context: Context, folderName: String) {
+    private val storeDir = File(context.applicationContext.filesDir, folderName).apply {
+        if (!exists()) mkdirs()
+    }
+
+    private fun keyForUrl(url: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    suspend fun saveArticle(article: WikiArticle) = withContext(Dispatchers.IO) {
+        runCatching {
+            val id = keyForUrl(article.sourceUrl)
+            val jsonFile = File(storeDir, "$id.json")
+            val imgFile = File(storeDir, "$id.jpg")
+
+            article.canvasBitmap?.let { bmp ->
+                FileOutputStream(imgFile).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                }
+            }
+
+            val sectionsArr = JSONArray()
+            for (sec in article.fullSections) {
+                val sentArr = JSONArray()
+                sec.sentences.forEach { sentArr.put(it) }
+                sectionsArr.put(
+                    JSONObject()
+                        .put("heading", sec.heading)
+                        .put("sentences", sentArr)
+                )
+            }
+
+            val summaryArr = JSONArray().apply {
+                article.summarySentences.forEach { put(it) }
+            }
+            val conceptsArr = JSONArray().apply {
+                article.concepts.forEach { put(it) }
+            }
+
+            val root = JSONObject()
+                .put("title", article.title)
+                .put("description", article.description)
+                .put("sourceBadge", article.sourceBadge)
+                .put("summarySentences", summaryArr)
+                .put("concepts", conceptsArr)
+                .put("canvasUrl", article.canvasUrl ?: "")
+                .put("fullSections", sectionsArr)
+                .put("isFullArticleLoaded", article.isFullArticleLoaded)
+                .put("isDownloaded", article.isDownloaded)
+                .put("sourceUrl", article.sourceUrl)
+
+            jsonFile.writeText(root.toString())
+        }
+    }
+
+    suspend fun removeArticle(sourceUrl: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val id = keyForUrl(sourceUrl)
+            File(storeDir, "$id.json").delete()
+            File(storeDir, "$id.jpg").delete()
+        }
+    }
+
+    suspend fun clearAll() = withContext(Dispatchers.IO) {
+        runCatching {
+            storeDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    suspend fun loadAllArticles(): List<WikiArticle> = withContext(Dispatchers.IO) {
+        val files = storeDir.listFiles { f -> f.extension == "json" }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return@withContext emptyList()
+
+        files.mapNotNull { jsonFile ->
+            runCatching {
+                val root = JSONObject(jsonFile.readText())
+                val id = jsonFile.nameWithoutExtension
+                val imgFile = File(storeDir, "$id.jpg")
+                val bitmap = if (imgFile.exists()) {
+                    BitmapFactory.decodeFile(imgFile.absolutePath)
+                } else {
+                    null
+                }
+
+                val summaryArr = root.getJSONArray("summarySentences")
+                val summary = List(summaryArr.length()) { i -> summaryArr.getString(i) }
+
+                val conceptsArr = root.optJSONArray("concepts")
+                val concepts = if (conceptsArr != null) {
+                    List(conceptsArr.length()) { i -> conceptsArr.getString(i) }
+                } else {
+                    emptyList()
+                }
+
+                val sectionsArr = root.optJSONArray("fullSections")
+                val sections = if (sectionsArr != null) {
+                    List(sectionsArr.length()) { i ->
+                        val secObj = sectionsArr.getJSONObject(i)
+                        val sArr = secObj.getJSONArray("sentences")
+                        WikiSection(
+                            heading = secObj.getString("heading"),
+                            sentences = List(sArr.length()) { j -> sArr.getString(j) }
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+
+                WikiArticle(
+                    title = root.getString("title"),
+                    description = root.optString("description", ""),
+                    sourceBadge = root.optString("sourceBadge", "WIKIPEDIA"),
+                    summarySentences = summary,
+                    concepts = concepts,
+                    canvasUrl = root.optString("canvasUrl").takeIf { it.isNotBlank() },
+                    canvasBitmap = bitmap,
+                    fullSections = sections,
+                    isFullArticleLoaded = root.optBoolean("isFullArticleLoaded", sections.isNotEmpty()),
+                    isDownloaded = root.optBoolean("isDownloaded", false),
+                    sourceUrl = root.getString("sourceUrl")
+                )
+            }.getOrNull()
+        }
+    }
+}
+
 class CuriosityFeedEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(
         "wikiscroll_curiosity_engine",
@@ -203,15 +348,10 @@ class CuriosityFeedEngine(context: Context) {
         val weights = loadMap()
 
         return candidates.maxBy { candidate ->
-            // 1) Broad concept preference
             val affinityScore = candidate.concepts.sumOf { c -> weights[c]?.weight ?: 0.0 }
-
-            // 2) Diversity bonus when source badge or concept wasn't just seen
             val badgeDiversity = if (candidate.sourceBadge !in recentBadges.takeLast(2)) 1.15 else -0.65
             val conceptOverlap = candidate.concepts.count { it in recentConcepts.takeLast(4) }
             val conceptDiversity = (1.0 - (conceptOverlap * 0.45)).coerceAtLeast(-1.0)
-
-            // 3) Serendipity boost for fresh/visual items + balanced exploration jitter
             val mediaBonus = if (candidate.canvasBitmap != null) 0.45 else 0.0
             val jitter = Random.nextDouble(-1.8, 1.8)
 
@@ -284,7 +424,7 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
-    private val appUserAgent = "WikiScroll/0.8 (Android; https://github.com/wikiscroll)"
+    private val appUserAgent = "WikiScroll/0.9 (Android; https://github.com/wikiscroll)"
 
     suspend fun fetchNextArticleForMode(
         mode: FeedMode,
