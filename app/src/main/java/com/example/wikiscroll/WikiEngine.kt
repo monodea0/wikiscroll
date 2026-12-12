@@ -3,6 +3,8 @@ package com.example.wikiscroll
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -22,7 +24,6 @@ import java.security.MessageDigest
 import java.text.BreakIterator
 import java.text.SimpleDateFormat
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.pow
@@ -61,13 +62,23 @@ data class WikiArticle(
         get() = fullSections.flatMap { it.sentences }
 }
 
+object NetworkMonitor {
+    fun isOnline(context: Context): Boolean {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+}
+
 /**
- * Tracks tag preferences with exponential daily decay (0.95^days).
+ * Broad-concept tag affinity with exponential daily decay (0.95^days).
  * Weights: Like = +4.0, Dislike = -4.5, Save = +6.0.
  */
 class TagAffinityEngine(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(
-        "wikiscroll_tag_affinity",
+        "wikiscroll_broad_affinity",
         Context.MODE_PRIVATE
     )
 
@@ -78,7 +89,73 @@ class TagAffinityEngine(context: Context) {
 
         private const val DECAY_PER_DAY = 0.95
         private const val MILLIS_PER_DAY = 86_400_000.0
-        private const val KEY_STATE = "tag_weights_json"
+        private const val KEY_STATE = "concept_weights_json"
+
+        private val conceptRules: List<Pair<String, List<String>>> = listOf(
+            "science & nature" to listOf(
+                "science", "biology", "chemistry", "physics", "animal", "bird", "shark",
+                "plant", "species", "ecology", "wildlife", "nature", "evolution", "medicine",
+                "health", "ice", "climate", "ocean", "marine"
+            ),
+            "space & cosmos" to listOf(
+                "space", "astronomy", "nasa", "planet", "star", "galaxy", "moon", "orbit",
+                "telescope", "cosmos", "asteroid", "solar"
+            ),
+            "history & society" to listOf(
+                "history", "historical", "century", "ancient", "war", "empire", "king",
+                "queen", "treaty", "civilization", "archaeology", "on this day", "society",
+                "politics", "law", "economy"
+            ),
+            "culture & arts" to listOf(
+                "art", "music", "literature", "book", "novel", "film", "cinema", "theatre",
+                "theater", "architecture", "mythology", "culture", "language", "painting",
+                "sculpture", "museum"
+            ),
+            "places & exploration" to listOf(
+                "geography", "city", "island", "river", "mountain", "region", "country",
+                "expedition", "atlas obscura", "smithsonian", "travel", "landmark", "heritage"
+            ),
+            "tech & invention" to listOf(
+                "technology", "engineering", "invention", "computing", "computer", "radio",
+                "aircraft", "ship", "railway", "mathematics", "math", "algorithm", "energy"
+            ),
+            "curiosities & oddities" to listOf(
+                "unusual", "oddities", "fun fact", "did you know", "curiosity", "record",
+                "hoax", "legend", "mystery", "trivia"
+            )
+        )
+
+        fun extractBroadConcepts(rawTags: List<String>, title: String, description: String): List<String> {
+            val haystack = buildString {
+                append(title.lowercase(Locale.US))
+                append(" ")
+                append(description.lowercase(Locale.US))
+                append(" ")
+                rawTags.forEach { t ->
+                    val clean = t.lowercase(Locale.US)
+                    // Drop hyper-specific tags like pure years, "established in ...", "based in ..."
+                    if (!clean.matches(Regex("\\d{3,4}")) &&
+                        !clean.contains("established in ") &&
+                        !clean.contains("based in ") &&
+                        !clean.contains("births") &&
+                        !clean.contains("deaths")
+                    ) {
+                        append(clean)
+                        append(" ")
+                    }
+                }
+            }
+
+            val matched = conceptRules.filter { (_, keywords) ->
+                keywords.any { kw -> haystack.contains(kw) }
+            }.map { it.first }
+
+            return if (matched.isNotEmpty()) {
+                matched.take(3)
+            } else {
+                listOf("curiosities & oddities")
+            }
+        }
     }
 
     private data class TagEntry(val weight: Double, val updatedAt: Long)
@@ -96,7 +173,7 @@ class TagAffinityEngine(context: Context) {
                 val updatedAt = item.getLong("t")
                 val elapsedDays = ((now - updatedAt).coerceAtLeast(0L)) / MILLIS_PER_DAY
                 val decayed = storedWeight * DECAY_PER_DAY.pow(elapsedDays)
-                if (abs(decayed) > 0.02) {
+                if (abs(decayed) > 0.03) {
                     result[tag] = TagEntry(decayed, now)
                 }
             }
@@ -107,7 +184,7 @@ class TagAffinityEngine(context: Context) {
     private fun saveMap(map: Map<String, TagEntry>) {
         val root = JSONObject()
         for ((tag, entry) in map) {
-            if (abs(entry.weight) > 0.02) {
+            if (abs(entry.weight) > 0.03) {
                 root.put(
                     tag,
                     JSONObject()
@@ -142,7 +219,7 @@ class TagAffinityEngine(context: Context) {
         }
     }
 
-    fun topRankedTags(limit: Int = 8): List<Pair<String, Double>> {
+    fun topRankedTags(limit: Int = 7): List<Pair<String, Double>> {
         return loadMap()
             .filterValues { abs(it.weight) > 0.05 }
             .entries
@@ -157,10 +234,11 @@ class TagAffinityEngine(context: Context) {
 }
 
 /**
- * Persists downloaded articles + canvas images to app internal storage for full offline access.
+ * Disk-backed article store used both for persistent offline downloads
+ * and for warming the feed across app restarts.
  */
-class OfflineCacheStore(context: Context) {
-    private val cacheDir = File(context.applicationContext.filesDir, "offline_articles").apply {
+class ArticleDiskStore(context: Context, folderName: String) {
+    private val storeDir = File(context.applicationContext.filesDir, folderName).apply {
         if (!exists()) mkdirs()
     }
 
@@ -172,8 +250,8 @@ class OfflineCacheStore(context: Context) {
     suspend fun saveArticle(article: WikiArticle) = withContext(Dispatchers.IO) {
         runCatching {
             val id = keyForUrl(article.sourceUrl)
-            val jsonFile = File(cacheDir, "$id.json")
-            val imgFile = File(cacheDir, "$id.jpg")
+            val jsonFile = File(storeDir, "$id.json")
+            val imgFile = File(storeDir, "$id.jpg")
 
             article.canvasBitmap?.let { bmp ->
                 FileOutputStream(imgFile).use { out ->
@@ -208,6 +286,7 @@ class OfflineCacheStore(context: Context) {
                 .put("canvasUrl", article.canvasUrl ?: "")
                 .put("fullSections", sectionsArr)
                 .put("isFullArticleLoaded", article.isFullArticleLoaded)
+                .put("isDownloaded", article.isDownloaded)
                 .put("sourceUrl", article.sourceUrl)
                 .put("savedAt", System.currentTimeMillis())
 
@@ -218,19 +297,19 @@ class OfflineCacheStore(context: Context) {
     suspend fun removeArticle(sourceUrl: String) = withContext(Dispatchers.IO) {
         runCatching {
             val id = keyForUrl(sourceUrl)
-            File(cacheDir, "$id.json").delete()
-            File(cacheDir, "$id.jpg").delete()
+            File(storeDir, "$id.json").delete()
+            File(storeDir, "$id.jpg").delete()
         }
     }
 
     suspend fun clearAll() = withContext(Dispatchers.IO) {
         runCatching {
-            cacheDir.listFiles()?.forEach { it.delete() }
+            storeDir.listFiles()?.forEach { it.delete() }
         }
     }
 
     suspend fun loadAllArticles(): List<WikiArticle> = withContext(Dispatchers.IO) {
-        val files = cacheDir.listFiles { f -> f.extension == "json" }
+        val files = storeDir.listFiles { f -> f.extension == "json" }
             ?.sortedByDescending { it.lastModified() }
             ?: return@withContext emptyList()
 
@@ -238,7 +317,7 @@ class OfflineCacheStore(context: Context) {
             runCatching {
                 val root = JSONObject(jsonFile.readText())
                 val id = jsonFile.nameWithoutExtension
-                val imgFile = File(cacheDir, "$id.jpg")
+                val imgFile = File(storeDir, "$id.jpg")
                 val bitmap = if (imgFile.exists()) {
                     BitmapFactory.decodeFile(imgFile.absolutePath)
                 } else {
@@ -279,7 +358,7 @@ class OfflineCacheStore(context: Context) {
                     canvasBitmap = bitmap,
                     fullSections = sections,
                     isFullArticleLoaded = root.optBoolean("isFullArticleLoaded", sections.isNotEmpty()),
-                    isDownloaded = true,
+                    isDownloaded = root.optBoolean("isDownloaded", false),
                     sourceUrl = root.getString("sourceUrl")
                 )
             }.getOrNull()
@@ -338,7 +417,7 @@ object SentenceSplitter {
 }
 
 class WikiRepository {
-    private val appUserAgent = "WikiCalmScroll/0.5 (Android; https://github.com/wikiscroll)"
+    private val appUserAgent = "WikiScroll/0.6 (Android; https://github.com/wikiscroll)"
 
     suspend fun fetchNextArticleForMode(
         mode: FeedMode,
@@ -367,7 +446,7 @@ class WikiRepository {
                 { fetchRssFunFact("https://www.smithsonianmag.com/rss/smart-news/", "SMITHSONIAN") }
             ).shuffled()
 
-            for (provider in providers.take(4)) {
+            for (provider in providers.take(3)) {
                 provider().onSuccess { art ->
                     if (art.sourceUrl !in excludedUrls && pool.none { it.sourceUrl == art.sourceUrl }) {
                         pool.add(art)
@@ -380,7 +459,7 @@ class WikiRepository {
             }
 
             pool.maxBy { candidate ->
-                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-1.25, 1.25)
+                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-2.0, 2.0)
             }
         }
     }
@@ -443,12 +522,18 @@ class WikiRepository {
 
                     val sentences = SentenceSplitter.split(caption).ifEmpty { listOf(caption) }
                     val bitmap = imgUrl?.let { downloadBitmap(it) }
+                    val cleanTitle = title.replace("_", " ")
+                    val broadTags = TagAffinityEngine.extractBroadConcepts(
+                        listOf("photography", "picture of the day", "visual"),
+                        cleanTitle,
+                        caption
+                    )
                     WikiArticle(
-                        title = title.replace("_", " "),
+                        title = cleanTitle,
                         description = "Wikimedia Commons · Picture of the Day",
                         sourceBadge = "WIKIMEDIA POTD",
                         summarySentences = sentences,
-                        tags = listOf("photography", "picture of the day", "visual"),
+                        tags = broadTags,
                         canvasUrl = imgUrl,
                         canvasBitmap = bitmap,
                         fullSections = listOf(WikiSection("Overview", sentences)),
@@ -493,18 +578,21 @@ class WikiRepository {
             val sentences = SentenceSplitter.split(explanation)
             require(sentences.isNotEmpty()) { "Empty APOD explanation" }
 
-            val bitmap = imgUrl?.let { downloadBitmap(it) }
-                ?: fetchWikiImageFallback(title)
-            val fallbackBitmap = if (bitmap == null && imgUrl == null) fetchWikiImageFallback(title) else bitmap
+            val bitmap = imgUrl?.let { downloadBitmap(it) } ?: fetchWikiImageFallback(title)
+            val broadTags = TagAffinityEngine.extractBroadConcepts(
+                listOf("space", "astronomy", "nasa", "science"),
+                title,
+                explanation
+            )
 
             WikiArticle(
                 title = title,
                 description = "NASA · Astronomy Picture of the Day",
                 sourceBadge = "NASA APOD",
                 summarySentences = sentences,
-                tags = listOf("space", "astronomy", "nasa", "science"),
+                tags = broadTags,
                 canvasUrl = imgUrl,
-                canvasBitmap = fallbackBitmap,
+                canvasBitmap = bitmap,
                 fullSections = listOf(WikiSection("Astronomy Notes", sentences)),
                 isFullArticleLoaded = true,
                 sourceUrl = pageUrl
@@ -546,13 +634,18 @@ class WikiRepository {
                     .find(rawDesc)?.groupValues?.get(1)
 
             val bitmap = mediaUrl?.let { downloadBitmap(it) } ?: fetchWikiImageFallback(cleanTitle)
+            val broadTags = TagAffinityEngine.extractBroadConcepts(
+                listOf(badge.lowercase(Locale.US), "curiosity", "discovery", "fun fact"),
+                cleanTitle,
+                cleanText.joinToString(" ")
+            )
 
             WikiArticle(
                 title = cleanTitle,
                 description = badge.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) },
                 sourceBadge = badge,
                 summarySentences = cleanText,
-                tags = listOf(badge.lowercase(Locale.US), "curiosity", "discovery", "fun fact"),
+                tags = broadTags,
                 canvasUrl = mediaUrl,
                 canvasBitmap = bitmap,
                 fullSections = listOf(WikiSection("Overview", cleanText)),
@@ -587,14 +680,18 @@ class WikiRepository {
 
         val bitmap = thumbUrl?.let { downloadBitmap(it) } ?: fetchWikiImageFallback(title)
         val leadSentences = SentenceSplitter.split(leadFact).ifEmpty { listOf(leadFact) }
-        val tags = (fetchCategoryTags(title, description) + extraTags).distinct().take(10)
+        val broadTags = TagAffinityEngine.extractBroadConcepts(
+            extraTags + fetchRawCategories(title),
+            title,
+            description
+        )
 
         return WikiArticle(
             title = title,
             description = description,
             sourceBadge = badge,
             summarySentences = leadSentences,
-            tags = tags,
+            tags = broadTags,
             canvasUrl = thumbUrl,
             canvasBitmap = bitmap,
             fullSections = emptyList(),
@@ -634,14 +731,18 @@ class WikiRepository {
             require(sentences.isNotEmpty()) { "Empty summary for $cleanTitle" }
 
             val bitmap = imageUrl?.let { downloadBitmap(it) }
-            val tags = (fetchCategoryTags(cleanTitle, description) + extraTags).distinct().take(10)
+            val broadTags = TagAffinityEngine.extractBroadConcepts(
+                extraTags + fetchRawCategories(cleanTitle),
+                cleanTitle,
+                description
+            )
 
             WikiArticle(
                 title = cleanTitle,
                 description = description,
                 sourceBadge = badge,
                 summarySentences = sentences,
-                tags = tags,
+                tags = broadTags,
                 canvasUrl = imageUrl,
                 canvasBitmap = bitmap,
                 fullSections = emptyList(),
@@ -670,7 +771,7 @@ class WikiRepository {
     ): Result<WikiArticle> = withContext(Dispatchers.IO) {
         runCatching {
             val candidates = mutableListOf<WikiArticle>()
-            repeat(5) {
+            repeat(3) {
                 fetchRandomSummaryArticle().onSuccess { art ->
                     if (art.sourceUrl !in excludedUrls && candidates.none { it.sourceUrl == art.sourceUrl }) {
                         candidates.add(art)
@@ -680,7 +781,7 @@ class WikiRepository {
             require(candidates.isNotEmpty()) { "Unable to fetch article candidates." }
 
             candidates.maxBy { candidate ->
-                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-1.25, 1.25)
+                affinityEngine.scoreArticle(candidate.tags) + Random.nextDouble(-2.0, 2.0)
             }
         }
     }
@@ -710,7 +811,11 @@ class WikiRepository {
             val sentences = SentenceSplitter.split(extract)
             require(sentences.isNotEmpty()) { "Empty article summary returned." }
 
-            val tags = fetchCategoryTags(title, description)
+            val broadTags = TagAffinityEngine.extractBroadConcepts(
+                fetchRawCategories(title),
+                title,
+                description
+            )
             val bitmap = imageUrl?.let { downloadBitmap(it) }
 
             WikiArticle(
@@ -718,7 +823,7 @@ class WikiRepository {
                 description = description,
                 sourceBadge = "RANDOM WIKI",
                 summarySentences = sentences,
-                tags = tags,
+                tags = broadTags,
                 canvasUrl = imageUrl,
                 canvasBitmap = bitmap,
                 fullSections = emptyList(),
@@ -728,20 +833,12 @@ class WikiRepository {
         }
     }
 
-    private fun fetchCategoryTags(title: String, description: String): List<String> {
-        val tags = linkedSetOf<String>()
-
-        val stopWords = setOf("the", "and", "for", "with", "from", "that", "this", "was", "are", "born")
-        description.lowercase(Locale.US)
-            .split(Regex("[^a-z0-9]+"))
-            .filter { it.length >= 4 && it !in stopWords }
-            .take(4)
-            .forEach { tags.add(it) }
-
+    private fun fetchRawCategories(title: String): List<String> {
+        val cats = mutableListOf<String>()
         runCatching {
             val encodedTitle = URLEncoder.encode(title, "UTF-8")
             val catUrl =
-                "https://en.wikipedia.org/w/api.php?action=query&prop=categories&clshow=!hidden&cllimit=10&format=json&titles=$encodedTitle"
+                "https://en.wikipedia.org/w/api.php?action=query&prop=categories&clshow=!hidden&cllimit=8&format=json&titles=$encodedTitle"
             val catJson = httpGet(catUrl)
             val pages = JSONObject(catJson).getJSONObject("query").getJSONObject("pages")
             val key = pages.keys().next()
@@ -757,13 +854,12 @@ class WikiRepository {
                         !rawCat.startsWith("cs1 ") &&
                         !rawCat.startsWith("webarchive ")
                     ) {
-                        tags.add(rawCat)
+                        cats.add(rawCat)
                     }
                 }
             }
         }
-
-        return tags.take(10).toList()
+        return cats
     }
 
     suspend fun fetchFullArticle(article: WikiArticle): Result<WikiArticle> = withContext(Dispatchers.IO) {
@@ -840,7 +936,7 @@ class WikiRepository {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
 
             var sampleSize = 1
-            while (bounds.outWidth / sampleSize > 1200 || bounds.outHeight / sampleSize > 1200) {
+            while (bounds.outWidth / sampleSize > 1000 || bounds.outHeight / sampleSize > 1000) {
                 sampleSize *= 2
             }
 
@@ -856,8 +952,8 @@ class WikiRepository {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = true
-            connectTimeout = 10_000
-            readTimeout = 10_000
+            connectTimeout = 7_000
+            readTimeout = 7_000
             setRequestProperty("User-Agent", appUserAgent)
             setRequestProperty("Accept", "image/*,*/*;q=0.8")
         }
@@ -868,8 +964,8 @@ class WikiRepository {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = true
-            connectTimeout = 10_000
-            readTimeout = 10_000
+            connectTimeout = 7_000
+            readTimeout = 7_000
             setRequestProperty("User-Agent", appUserAgent)
             setRequestProperty("Accept", "application/json,application/xml,text/xml,*/*")
         }
