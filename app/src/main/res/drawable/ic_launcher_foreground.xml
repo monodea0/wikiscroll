@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://android.com"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1000"
+    android:viewportHeight="1000">
+
+    <group
+        android:scaleX="0.68"
+        android:scaleY="0.68"
+        android:pivotX="500"
+        android:pivotY="500">
+
+        <!-- Outer Solid Ring -->
+        <path
+            android:strokeColor="#5E4D36"
+            android:strokeWidth="6"
+            android:pathData="M 500,255 A 245,245 0 1,1 499.9,255 Z" />
+
+        <!-- Inner Ring -->
+        <path
+            android:strokeColor="#8C7452"
+            android:strokeWidth="5"
+            android:pathData="M 500,278 A 222,222 0 1,1 499.9,278 Z" />
+
+        <!-- Diagonal Star Points -->
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L540,415 L695,305 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L695,305 L585,460 Z" />
+
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L585,540 L695,695 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L695,695 L540,585 Z" />
+
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L460,585 L305,695 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L305,695 L415,540 Z" />
+
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L415,460 L305,305 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L305,305 L460,415 Z" />
+
+        <!-- Cardinal Star Points -->
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L440,440 L500,115 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L500,115 L560,440 Z" />
+
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L560,440 L885,500 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L885,500 L560,560 Z" />
+
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L560,560 L500,885 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L500,885 L440,560 Z" />
+
+        <path android:fillColor="#F6EFE2" android:pathData="M500,500 L440,560 L115,500 Z" />
+        <path android:fillColor="#E5B75B" android:pathData="M500,500 L115,500 L440,440 Z" />
+
+        <!-- Center 4-Point Sparkle -->
+        <path
+            android:fillColor="#F6EFE2"
+            android:pathData="M 500,435 Q 505,495 565,500 Q 505,505 500,565 Q 495,505 435,500 Q 495,495 500,435 Z" />
+    </group>
+</vector>
